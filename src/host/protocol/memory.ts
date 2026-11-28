@@ -275,7 +275,7 @@ export interface IdleReviewFailure {
   status: 'failed' | 'partial'
   runId?: string
   provider: string
-  receipts: Array<{ tool: string; action: string; documentId?: string; target?: string; revision?: string }>
+  receipts: Array<{ tool: string; action: string; documentId?: string; target?: string; revision?: string; sourceInstanceKey?: string; offerId?: string }>
 }
 
 export interface LifecycleSnapshot {

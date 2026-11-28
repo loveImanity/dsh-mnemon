@@ -21,3 +21,6 @@ coverage/
 
 # Mnemon workspace-local data
 /.mnemon/
+
+# Local experimental review verification reports
+/.review-*-results.json

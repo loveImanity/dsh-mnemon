@@ -381,6 +381,25 @@ describe('Composable View Memory compiler', () => {
     await generation.dispose()
   })
 
+  it('keeps Host action provenance separate from model input and freezes it for the Source', async () => {
+    const observed = vi.fn()
+    const definition = sourceDefinition()
+    const source = defineMemorySource({ ...definition, create(context) {
+      const runtime = definition.create(context)
+      return { ...runtime, mutate(request) { observed(request); return runtime.mutate!(request) } }
+    } })
+    const generation = new MemoryCompositionGeneration({ revision: 1, sources: [installedSource(source, 'work')], strategies: [installedStrategy()] })
+    try {
+      const view = await generation.compose(REQUEST)
+      const context = { review: { kind: 'idle-review' as const, sessionId: 'parent', turn: 1, throughSeq: 3, entries: [{ seq: 0, time: 1700000000000, text: 'original assertion' }] } }
+      await generation.executeAction(view, 'source:work/remember', { text: 'model summary' }, () => true, undefined, view, context)
+      expect(observed.mock.calls[0]![0].context).toEqual(context)
+      expect(Object.isFrozen(observed.mock.calls[0]![0].context.review.entries)).toBe(true)
+      await generation.executeAction(view, 'source:work/remember', { text: 'model summary' }, () => true)
+      expect(observed.mock.calls[1]![0].context).toBeUndefined()
+    } finally { await generation.dispose() }
+  })
+
   it('passes only operation identity and the owning Source grant to reads and writes', async () => {
     const observed = vi.fn()
     const definition = sourceDefinition()

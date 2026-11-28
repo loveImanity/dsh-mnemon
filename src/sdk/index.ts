@@ -1,3 +1,5 @@
+/** Experimental fork capability; absence means custom Host review is unsupported. */
+export const experimentalIdleReviewPolicyVersion = 1
 export { reserveMemoryProjection } from './projection-reservation.ts'
 export { installMemory } from './install.ts'
 export type { MnemonMemoryService, InstallMemoryOptions, MemoryInstallContribution } from './service.ts'
@@ -17,6 +19,9 @@ export { canonicalWorkspacePath, workspaceStorageId } from './workspace-storage.
 export type {
   ComposableMemoryView,
   MemoryActionOffer,
+  MemoryActionContext,
+  MemoryReviewEvidence,
+  MemoryIdleReviewPolicy,
   MemoryCompositionEvaluationReport,
   MemoryEvidence,
   MemoryMutationReceipt,

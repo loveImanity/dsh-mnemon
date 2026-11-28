@@ -3,6 +3,7 @@ import { setMaxListeners } from 'node:events'
 import type {
   ComposableMemoryView,
   MemoryActionOffer,
+  MemoryActionContext,
   MemoryAvailableSource,
   MemoryCapability,
   MemoryCompositionDiagnostic,
@@ -866,7 +867,7 @@ export class MemoryCompositionGeneration {
     return context
   }
 
-  async executeAction(view: ComposableMemoryView, offerId: string, input: MemoryJsonValue, authorize: (offer: MemoryActionOffer) => boolean | Promise<boolean>, signal?: AbortSignal, execution: object = view): Promise<MemoryMutationReceipt> {
+  async executeAction(view: ComposableMemoryView, offerId: string, input: MemoryJsonValue, authorize: (offer: MemoryActionOffer) => boolean | Promise<boolean>, signal?: AbortSignal, execution: object = view, context?: MemoryActionContext): Promise<MemoryMutationReceipt> {
     this.assertOpen()
     if (view.runtimeGeneration !== this.id) throw new Error('memory View belongs to a different runtime generation')
     const offer = view.actionOffers.find(candidate => candidate.id === offerId)
@@ -881,6 +882,7 @@ export class MemoryCompositionGeneration {
       view: this.sourceView(view, offer.sourceInstanceKey, execution), offer,
       ...(grant === undefined ? {} : { grant }),
       input: jsonClone(input, 'memory Action input'), ...(signal === undefined ? {} : { signal }),
+      ...(context === undefined ? {} : { context: jsonClone(context, 'Host memory Action context') }),
     })
     if (receipt.viewId !== view.id || receipt.offerId !== offer.id || receipt.sourceInstanceKey !== offer.sourceInstanceKey) {
       throw new Error('memory mutation Receipt is not bound to the requested ActionOffer')

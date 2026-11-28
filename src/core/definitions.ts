@@ -244,6 +244,34 @@ export function defineMemorySource<T extends MemorySourceDefinition>(definition:
   return Object.freeze({ manifest: normalizedManifest, create: definition.create }) as T
 }
 
+function validateIdleReviewPolicy(value: unknown): void {
+  const policy = asPlainObject(value, 'idle review policy')
+  requiredText(policy.persona, 'idle review persona', 32_000)
+  const schema = asPlainObject(policy.outputSchema, 'idle review output schema')
+  if (canonicalMemoryJson(schema).length > 32_000) throw new Error('idle review output schema is too long')
+  const properties = asPlainObject(schema.properties, 'idle review output schema properties')
+  if (schema.type !== 'object' || !Array.isArray(schema.required)
+    || !schema.required.includes('summary') || !schema.required.includes('action')
+    || !isPlainObject(properties.summary) || properties.summary.type !== 'string'
+    || !isPlainObject(properties.action) || properties.action.type !== 'string') {
+    throw new Error('idle review output schema must require string summary and action')
+  }
+  if (!Array.isArray(policy.targets) || policy.targets.length === 0 || policy.targets.length > 16) throw new Error('idle review targets must contain 1..16 Sources')
+  const types: string[] = []
+  let actions = 0
+  for (const value of policy.targets) {
+    const target = asPlainObject(value, 'idle review target')
+    types.push(id(target.sourceTypeId, 'idle review source type'))
+    for (const key of ['routes', 'actions'] as const) {
+      if (!Array.isArray(target[key]) || target[key].length > 16) throw new Error(`idle review ${key} must contain at most 16 operation ids`)
+      uniqueIds(target[key] as string[], `idle review ${key}`)
+    }
+    actions += (target.actions as string[]).length
+  }
+  uniqueIds(types, 'idle review source type')
+  if (actions === 0) throw new Error('idle review policy requires at least one action')
+}
+
 export function defineMemoryStrategy<T extends MemoryStrategyDefinition>(definition: T): T {
   const manifest = definition.manifest
   if (manifest.apiVersion !== COMPOSABLE_MEMORY_API_VERSION) throw new Error(`unsupported memory Strategy API: ${String(manifest.apiVersion)}`)
@@ -255,6 +283,10 @@ export function defineMemoryStrategy<T extends MemoryStrategyDefinition>(definit
   if (typeof definition.compose !== 'function') throw new Error(`memory Strategy compose() is required: ${typeId}`)
   if (definition.createTurn !== undefined && typeof definition.createTurn !== 'function') throw new Error('memory Strategy createTurn must be a function')
   if (manifest.workflows !== undefined && !Array.isArray(manifest.workflows)) throw new Error('memory Strategy workflows must be a list')
+  if (manifest.idleReviewPolicy !== undefined) {
+    if (!manifest.workflows?.includes('idle-review')) throw new Error('idle review policy requires explicit idle-review workflow')
+    validateIdleReviewPolicy(manifest.idleReviewPolicy)
+  }
   const normalizedManifest = jsonClone({
     ...manifest,
     typeId,

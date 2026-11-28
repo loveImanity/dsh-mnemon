@@ -1,6 +1,7 @@
 import type {
   ComposableMemoryView,
   MemoryActionOffer,
+  MemoryActionContext,
   MemoryEvidence,
   MemoryJsonValue,
   MemoryMutationReceipt,
@@ -190,10 +191,11 @@ export class ComposableMemoryTurnManager {
     input: MemoryJsonValue,
     authorize: (offer: MemoryActionOffer) => boolean | Promise<boolean>,
     signal?: AbortSignal,
+    context?: MemoryActionContext,
   ): Promise<MemoryMutationReceipt> {
     const stored = this.requireTurn(turnId)
     const operation = this.generations.acquire(stored.lease.id)
-    try { return await operation.generation.executeAction(stored.context.view, offerId, input, authorize, signal, stored.context) }
+    try { return await operation.generation.executeAction(stored.context.view, offerId, input, authorize, signal, stored.context, context) }
     finally { operation.release() }
   }
 

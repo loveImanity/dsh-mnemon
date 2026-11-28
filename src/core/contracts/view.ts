@@ -107,6 +107,13 @@ export interface MemorySourceManifest {
 export const MEMORY_STRATEGY_WORKFLOWS = ['idle-review', 'runtime-capacity'] as const
 export type MemoryStrategyWorkflow = typeof MEMORY_STRATEGY_WORKFLOWS[number]
 
+/** Experimental opt-in policy. The Host intersects requests with the current View; declarations grant no authority. */
+export interface MemoryIdleReviewPolicy {
+  persona: string
+  outputSchema: Record<string, MemoryJsonValue>
+  targets: Array<{ sourceTypeId: string; routes: string[]; actions: string[] }>
+}
+
 export interface MemoryStrategyManifest {
   apiVersion: typeof COMPOSABLE_MEMORY_API_VERSION
   kind: 'strategy'
@@ -119,6 +126,7 @@ export interface MemoryStrategyManifest {
   maxActions: number
   extensionSlots?: string[]
   workflows?: MemoryStrategyWorkflow[]
+  idleReviewPolicy?: MemoryIdleReviewPolicy
 }
 
 export const ANY_MEMORY_STRATEGY = '*' as const
@@ -362,6 +370,18 @@ export interface MemorySourceViewContext {
   scope: MemoryOperationScope
 }
 
+/** Host-origin evidence, never model action input. Evidence is not a grant or proof of shared publication rights. */
+export interface MemoryReviewEvidence {
+  kind: 'idle-review'
+  sessionId: string
+  turn: number
+  throughSeq: number
+  entries: Array<{ seq: number; time: number; text: string }>
+}
+export interface MemoryActionContext {
+  review?: MemoryReviewEvidence
+}
+
 export interface MemorySourceRuntime {
   facts(request: MemoryViewRequest, signal?: AbortSignal): MemorySourceFacts | Promise<MemorySourceFacts>
   project(request: MemoryProjectionRequest, signal?: AbortSignal): MemoryViewContribution | Promise<MemoryViewContribution>
@@ -378,6 +398,7 @@ export interface MemorySourceRuntime {
     offer: MemoryActionOffer
     grant?: MemoryReadGrant
     input: MemoryJsonValue
+    context?: MemoryActionContext
     signal?: AbortSignal
   }): MemoryMutationReceipt | Promise<MemoryMutationReceipt>
   dispose?(): void | Promise<void>

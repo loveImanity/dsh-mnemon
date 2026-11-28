@@ -44,7 +44,17 @@ export interface CapturedToolFailure {
   detail: string
 }
 
-export function reviewReceipt(receipt: CapturedToolReceipt): IdleReviewFailure['receipts'][number] | undefined {
+export function reviewReceipt(receipt: CapturedToolReceipt, customPolicy = false): IdleReviewFailure['receipts'][number] | undefined {
+  if (customPolicy) {
+    const value = optionalObject(receipt.value)
+    const args = optionalObject(receipt.arguments)
+    if (receipt.name !== 'mnemon_view_action' || value?.status !== 'succeeded'
+      || typeof value.offerId !== 'string' || value.offerId !== args?.offerId
+      || typeof value.sourceInstanceKey !== 'string' || typeof value.viewId !== 'string'
+      || !(value.completion === 'candidate' && value.committedAt === undefined || mutationResultCommitted(value))) return undefined
+    return { tool: receipt.name, action: String(value.completion), sourceInstanceKey: value.sourceInstanceKey, offerId: value.offerId,
+      ...(typeof value.revision === 'string' ? { revision: value.revision } : {}) }
+  }
   if (!mutationResultCommitted(receipt.value)) return undefined
   const value = object(receipt.value)
   const args = optionalObject(receipt.arguments)
@@ -58,8 +68,19 @@ export function reviewReceipt(receipt: CapturedToolReceipt): IdleReviewFailure['
   }
 }
 
+export function assertPolicyReviewOutcome(result: Record<string, unknown>, receipts: CapturedToolReceipt[]): void {
+  const durable = receipts.map(receipt => reviewReceipt(receipt, true)).filter(receipt => receipt !== undefined)
+  if (result.action === 'skipped' ? receipts.length > 0 : durable.length === 0 || durable.length !== receipts.length) {
+    throw new Error('Custom review outcome does not match authoritative operation receipts')
+  }
+  if (result.action !== 'candidate' && durable.some(receipt => receipt.action === 'candidate')) {
+    throw new Error('Custom review cannot claim committed success for candidate-only or mixed candidate writes')
+  }
+}
+
 export interface ToolReceiptRecovery {
   terminalTools: readonly string[]
+  customReviewPolicy?: boolean
 }
 
 export function object(value: unknown): Record<string, unknown> {

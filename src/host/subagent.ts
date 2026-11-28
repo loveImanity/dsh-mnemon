@@ -18,6 +18,9 @@ import type { ComposableMemoryTurn } from '../core/turns.ts'
 import { confineReadOnlyPolicy, idleReviewBlockReason, presentNativeTools, reviewLayerPolicy, startGuardedChild, startGuardedReview, type ReviewToolHost } from './review-tools.ts'
 import { usesToolBatchExecution } from './tool-execution.ts'
 import { reviewCheckpoint } from './review-checkpoint.ts'
+import { resolveReviewPolicy } from './review-policy.ts'
+import { reviewEvidence } from './review-evidence.ts'
+import type { MemoryActionContext } from '../core/contracts/index.ts'
 import { startWithContinuationTurns } from './continuation-turn.ts'
 import { assertAgentMemoryIncluded } from './workspace-exclusion.ts'
 import { configuredProviderNames, contextIsActive, isInactiveContextError, isTaskRecord, type ProviderConfigurationHost } from './agent-compat.ts'
@@ -25,7 +28,7 @@ import { childComposition, startSubagent, type SubagentStartAgents } from './sub
 import type { IdleReviewFailure, MemoryToolName } from './protocol.ts'
 import { assertDshOutputSchema, assertDshOutputValue } from './subagent-output-schema.ts'
 import { ANSWER_PERSONA, ANSWER_SCHEMA, AUTONOMOUS_WRITE_PERSONA, indentedText, METADATA_MAINTENANCE_PERSONA, METADATA_MAINTENANCE_SCHEMA, metadataSampleText, naturalEvidence, naturalRequest, PROVIDER_PLACEMENT_PERSONA, providerPlacementSchema, REQUEST_LABELS, reviewPersona, SUPERVISED_WRITE_PERSONA, TARGETED_WRITE_LABELS, WRITE_PERSONA, WRITE_SCHEMA } from './subagent-prompts.ts'
-import { isTool, missingSubagentResultMessage, object, optionalObject, recoverStructuredResult, reviewReceipt, strings, subagentFailureDetail, toolFailureDetail, type CapturedSubagentResult, type CapturedToolFailure, type CapturedToolReceipt, type HostToolResultObservation, type ToolReceiptRecovery } from './subagent-receipts.ts'
+import { assertPolicyReviewOutcome, isTool, missingSubagentResultMessage, object, optionalObject, recoverStructuredResult, reviewReceipt, strings, subagentFailureDetail, toolFailureDetail, type CapturedSubagentResult, type CapturedToolFailure, type CapturedToolReceipt, type HostToolResultObservation, type ToolReceiptRecovery } from './subagent-receipts.ts'
 import { archivableElsewhere } from './archive-destinations.ts'
 import { runtimeArchiveSource, runtimeLocked, type RuntimeModelResult, type RuntimeWriteContext } from './runtime-capacity.ts'
 import { archiveDocumentLocked, documentLocked, type DocumentWorkflowHost } from './document-archive.ts'
@@ -231,6 +234,7 @@ export class MnemonSubagentCoordinator {
   private disposeTaskNotices: (() => unknown) | undefined
   private readonly finishedChildren = new Set<string>()
   private readonly standaloneReviewIds = new Set<string>()
+  private readonly reviewActionContexts = new WeakMap<HostAgent, { context: MemoryActionContext; signal: AbortSignal }>()
   private isolatedReviewRunner: IsolatedReviewRunner | undefined
   private readonly continuations = new Map<HostAgent, () => unknown>()
   private readonly continuationOwners = new WeakMap<HostAgent, TaskContinuation>()
@@ -605,7 +609,10 @@ export class MnemonSubagentCoordinator {
       }
       let receipt: MemoryMutationReceipt | undefined
       const commit = async () => {
-        receipt = await graph.composableTurns.executeAction(turn.turnId, offerId, input, authorize, signal)
+        const review = this.reviewActionContexts.get(parent)
+        review?.signal.throwIfAborted()
+        receipt = await graph.composableTurns.executeAction(turn.turnId, offerId, input, authorize,
+          review === undefined ? signal : AbortSignal.any([signal, review.signal]), review?.context)
         return receipt.details as unknown as RuntimeMemoryMutationResult
       }
       if (offer === undefined || source === undefined || !runtimeCapacityWrite(viewStrategy(lease.generation, turn.view), source.sourceTypeId, offer.sourceActionId)) {
@@ -817,7 +824,21 @@ ${naturalRequest(request, target === undefined ? REQUEST_LABELS : TARGETED_WRITE
   }
 
   canReview(parent: HostAgent): boolean {
-    return this.reviewTools(parent).some(tool => tool !== 'mnemon_document_search')
+    const graph = this.runtimeSource.forAgent(parent)
+    const lease = graph.memoryComposition.acquire()
+    try {
+      const policy = lease.generation.strategy.definition.manifest.idleReviewPolicy
+      if (policy !== undefined) {
+        if (!graph.config.writeEnabled || !this.runtimeSource.config.writeEnabled
+          || !this.availableTools(parent, ['mnemon_view_action']).length) return false
+        const instances = lease.generation.sourceInstances()
+        return policy.targets.some(target => target.actions.length > 0
+          && allowsParticipation(graph.config, target.sourceTypeId, 'write', 'automatic')
+          && allowsParticipation(this.runtimeSource.config, target.sourceTypeId, 'write', 'automatic')
+          && instances.filter(source => source.sourceTypeId === target.sourceTypeId).length === 1)
+      }
+      return this.reviewTools(parent).some(tool => tool !== 'mnemon_document_search')
+    } finally { lease.release() }
   }
 
   checkReviewAccess(parent: HostAgent, signal: AbortSignal): Promise<boolean> {
@@ -856,25 +877,43 @@ ${naturalRequest(request, target === undefined ? REQUEST_LABELS : TARGETED_WRITE
       }
     }
     const execution = await this.runtimeSource.executions.workflow(parent, 'review', signal)
+    const contextOwners = new Set<HostAgent>()
     try {
       if (admission !== undefined) { execution.signal.throwIfAborted(); admission() }
       const view = execution.context.view
-      const instances = execution.graph.memoryComposition.generation(view.runtimeGeneration)!.sourceInstances()
-      const tools = this.reviewTools(parent).filter(tool => {
+      const generation = execution.graph.memoryComposition.generation(view.runtimeGeneration)!
+      const instances = generation.sourceInstances()
+      const declaration = generation.strategy.definition.manifest.idleReviewPolicy
+      const custom = declaration === undefined ? undefined : resolveReviewPolicy(declaration, view, instances,
+        (type, operation) => allowsParticipation(execution.graph.config, type, operation, 'automatic')
+          && allowsParticipation(this.runtimeSource.config, type, operation, 'automatic'))
+      if (declaration !== undefined && (custom === undefined || !execution.graph.config.writeEnabled || !this.runtimeSource.config.writeEnabled)) return skipped
+      const tools = custom === undefined ? this.reviewTools(parent).filter(tool => {
         if (tool === 'mnemon_document_search') return true
         const entry = memoryTool(tool)!
         return view.actionOffers.some(offer => offer.authority === undefined && offer.sourceActionId === entry.operation
           && instances.some(instance => instance.sourceInstanceKey === offer.sourceInstanceKey && instance.sourceTypeId === entry.sourceTypeId))
-      })
-      const writers = tools.filter(tool => tool !== 'mnemon_document_search')
+      }) : this.availableTools(parent, custom.tools)
+      const writers = tools.filter(tool => custom === undefined ? tool !== 'mnemon_document_search' : tool === 'mnemon_view_action')
       if (writers.length === 0) return skipped
       const prompt = preferred === 'fork' ? 'Review the inherited completed checkpoint now.' : reviewCheckpoint(parent.session, config.maxContextChars)
-      const base = reviewPersona(tools.includes('mnemon_runtime_memory'))
+      const base = custom?.persona ?? reviewPersona(tools.includes('mnemon_runtime_memory'))
       const persona = preferred === 'fork' ? base : base.replaceAll('inherited', 'supplied bounded')
+      const schema = custom?.outputSchema ?? WRITE_SCHEMA
+      const evidence = custom === undefined ? undefined : reviewEvidence(parent.session, parent.id, config.maxContextChars)
+      const guard = custom === undefined ? undefined : (call: ToolExecution) => {
+        if (call.name === RESULT_TOOL_NAME) return undefined
+        const refusal = custom.guard(call)
+        if (refusal === undefined && call.name === 'mnemon_view_action' && call.agent !== undefined) {
+          contextOwners.add(call.agent)
+          this.reviewActionContexts.set(call.agent, { context: evidence === undefined ? {} : { review: evidence }, signal: execution.signal })
+        }
+        return refusal
+      }
       const standalone = config.silent && preferred === 'spawn' && admission !== undefined && this.isolatedReviewRunner !== undefined
       const { provider, runId, result } = standalone
-        ? await this.runStandaloneReview(parent, prompt, tools, WRITE_SCHEMA, execution.signal, persona, { terminalTools: writers }, admission)
-        : await this.delegate(parent, 'review', 'Mnemon idle checkpoint review', prompt, tools, WRITE_SCHEMA, execution.signal, preferred, persona, { terminalTools: writers }, undefined, undefined, admission)
+        ? await this.runStandaloneReview(parent, prompt, tools, schema, execution.signal, persona, { terminalTools: writers, customReviewPolicy: custom !== undefined }, admission, guard)
+        : await this.delegate(parent, 'review', 'Mnemon idle checkpoint review', prompt, tools, schema, execution.signal, preferred, persona, { terminalTools: writers, customReviewPolicy: custom !== undefined }, guard, undefined, admission)
       const value = object(result.structured)
       return {
         delegated: true,
@@ -885,7 +924,10 @@ ${naturalRequest(request, target === undefined ? REQUEST_LABELS : TARGETED_WRITE
         memoryBodyIds: strings(value.memoryBodyIds),
         documentIds: strings(value.documentIds),
       }
-    } finally { execution.release() }
+    } finally {
+      for (const owner of contextOwners) this.reviewActionContexts.delete(owner)
+      execution.release()
+    }
   }
 
   private openResultCapture(
@@ -996,6 +1038,7 @@ This is the only completion channel for this run. Do not finish with a plain-tex
         if (structured !== undefined) assertDshOutputValue(outputSchema, structured)
         if (structured === undefined) throw new Error(missingSubagentResultMessage(lastToolFailures.get(runId)))
         if (operation === 'review' && ['failed', 'partial', 'unknown'].includes(String(object(structured).action))) throw new Error(`memory review reported ${object(structured).action}`)
+        if (recovery?.customReviewPolicy) assertPolicyReviewOutcome(object(structured), reviewReceipts.filter(receipt => receipt.agentId === runId))
         return {
           provider,
           runId,
@@ -1005,7 +1048,7 @@ This is the only completion channel for this run. Do not finish with a plain-tex
         }
       },
       toReviewError: (provider: string, error: unknown, runId: string | undefined) => {
-        const receipts = reviewReceipts.map(reviewReceipt).filter((receipt): receipt is NonNullable<typeof receipt> => receipt !== undefined)
+        const receipts = reviewReceipts.map(receipt => reviewReceipt(receipt, recovery?.customReviewPolicy)).filter((receipt): receipt is NonNullable<typeof receipt> => receipt !== undefined)
         if (receipts.length > 0 || !isInactiveContextError(error)) this.counters.failures += 1
         return new IdleReviewError(error instanceof Error ? error.message : String(error), {
           status: receipts.length > 0 ? 'partial' : 'failed', provider,
@@ -1038,6 +1081,7 @@ This is the only completion channel for this run. Do not finish with a plain-tex
     persona: string,
     recovery: ToolReceiptRecovery | undefined,
     admission: (() => void) | undefined,
+    guard?: (execution: ToolExecution) => string | undefined,
   ): Promise<{ provider: string; runId: string; result: HostSubagentResult }> {
     if (this.disposed) throw new Error('dsh-mnemon subagent coordinator is disposed')
     assertAgentMemoryIncluded(this.runtimeSource, parent)
@@ -1050,7 +1094,7 @@ This is the only completion channel for this run. Do not finish with a plain-tex
     const maxTokens = this.runtimeSource.config.idleReview.maxTokens
     const allowedTools = [...this.availableTools(parent, tools), RESULT_TOOL_NAME]
     const allowedWithPtc = new Set([...allowedTools, 'run_code'])
-    const layerPolicy = reviewLayerPolicy()
+    const layerPolicy = guard ?? reviewLayerPolicy()
     const capture = this.openResultCapture('review', outputSchema, signal, recovery, persona)
     capture.setRunId(sessionId)
     this.standaloneReviewIds.add(sessionId)
@@ -1162,7 +1206,7 @@ This is the only completion channel for this run. Do not finish with a plain-tex
         }, host)
       })
       if (operation === 'review') {
-        run = await startGuardedReview(this.resultRuntime, parent, [...tools, resultToolName], start, child => { capture!.setRunId(child.id) }, reviewLayerPolicy())
+        run = await startGuardedReview(this.resultRuntime, parent, [...tools, resultToolName], start, child => { capture!.setRunId(child.id) }, guard ?? reviewLayerPolicy())
       } else {
         const allowed = new Set(allowedTools)
         const textOnly = tools.length === 0
