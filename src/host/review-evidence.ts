@@ -7,6 +7,16 @@ function record(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
+/** Bounded previews of already-admitted text; line numbers include unmarked/blank lines. */
+export function reviewEvidenceReferences(evidence: MemoryReviewEvidence | undefined): { seq: number; lines: { line: number; preview: string }[] }[] {
+  let remaining = 128
+  return (evidence?.entries ?? []).map(entry => {
+    const lines = entry.text.split(/\r?\n/u).slice(0, remaining).map((text, line) => ({ line, preview: text.slice(0, 160) }))
+    remaining -= lines.length
+    return { seq: entry.seq, lines }
+  }).filter(entry => entry.lines.length > 0)
+}
+
 /** Bounded live checkpoint witness. Not a durable history export and not a team publication grant. */
 export function reviewEvidence(session: HostSession, sessionId: string, maxChars: number): MemoryReviewEvidence | undefined {
   const length = sessionLength(session)

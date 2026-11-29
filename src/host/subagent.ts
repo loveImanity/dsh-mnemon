@@ -19,7 +19,7 @@ import { confineReadOnlyPolicy, idleReviewBlockReason, presentNativeTools, revie
 import { usesToolBatchExecution } from './tool-execution.ts'
 import { reviewCheckpoint } from './review-checkpoint.ts'
 import { resolveReviewPolicy } from './review-policy.ts'
-import { reviewEvidence } from './review-evidence.ts'
+import { reviewEvidence, reviewEvidenceReferences } from './review-evidence.ts'
 import type { MemoryActionContext } from '../core/contracts/index.ts'
 import { startWithContinuationTurns } from './continuation-turn.ts'
 import { assertAgentMemoryIncluded } from './workspace-exclusion.ts'
@@ -898,9 +898,10 @@ ${naturalRequest(request, target === undefined ? REQUEST_LABELS : TARGETED_WRITE
       if (writers.length === 0) return skipped
       const prompt = preferred === 'fork' ? 'Review the inherited completed checkpoint now.' : reviewCheckpoint(parent.session, config.maxContextChars)
       const base = custom?.persona ?? reviewPersona(tools.includes('mnemon_runtime_memory'))
-      const persona = preferred === 'fork' ? base : base.replaceAll('inherited', 'supplied bounded')
-      const schema = custom?.outputSchema ?? WRITE_SCHEMA
       const evidence = custom === undefined ? undefined : reviewEvidence(parent.session, parent.id, config.maxContextChars)
+      const references = custom === undefined ? '' : `\n\nHost-verifiable source references for this run (seq is the original checkpoint event number, NOT a zero-based message index; line is zero-based within that event text): ${JSON.stringify(reviewEvidenceReferences(evidence))}. Other checkpoint events are context only and cannot authorize proposals. Reference availability alone is not sharing permission.`
+      const persona = (preferred === 'fork' ? base : base.replaceAll('inherited', 'supplied bounded')) + references
+      const schema = custom?.outputSchema ?? WRITE_SCHEMA
       const guard = custom === undefined ? undefined : (call: ToolExecution) => {
         if (call.name === RESULT_TOOL_NAME) return undefined
         const refusal = custom.guard(call)
