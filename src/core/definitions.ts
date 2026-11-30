@@ -270,6 +270,15 @@ function validateIdleReviewPolicy(value: unknown): void {
   }
   uniqueIds(types, 'idle review source type')
   if (actions === 0) throw new Error('idle review policy requires at least one action')
+  if (policy.sourceExecutor !== undefined) {
+    const executor = asPlainObject(policy.sourceExecutor, 'idle review source executor')
+    const sourceTypeId = id(executor.sourceTypeId, 'idle review executor source type')
+    const actionId = id(executor.actionId, 'idle review executor action')
+    if (!policy.targets.some(value => {
+      const target = value as { sourceTypeId: string; actions: string[] }
+      return target.sourceTypeId === sourceTypeId && target.actions.includes(actionId)
+    })) throw new Error('idle review source executor must select a declared target action')
+  }
 }
 
 export function defineMemoryStrategy<T extends MemoryStrategyDefinition>(definition: T): T {

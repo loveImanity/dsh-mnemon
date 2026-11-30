@@ -112,6 +112,9 @@ export interface MemoryIdleReviewPolicy {
   persona: string
   outputSchema: Record<string, MemoryJsonValue>
   targets: Array<{ sourceTypeId: string; routes: string[]; actions: string[] }>
+  /** Experimental: directly execute exactly one current View offer with {} and Host review evidence.
+   * Must name a declared target action; grants no additional authority. No reviewer LLM or fallback. */
+  sourceExecutor?: { sourceTypeId: string; actionId: string }
 }
 
 export interface MemoryStrategyManifest {
@@ -380,6 +383,12 @@ export interface MemoryReviewEvidence {
 }
 export interface MemoryActionContext {
   review?: MemoryReviewEvidence
+  /** Experimental Source executor ceiling: pinned View Sources with automatic write participation.
+   * Host-origin only; not model input and never a grant beyond each Source's own authorization. */
+  sourceTypes?: string[]
+  /** Experimental: exact unambiguous principalId from each selected Source's pinned read grant.
+   * No raw grants or model-provided identity; absent for Sources without a pinned principal. */
+  sourcePrincipals?: Record<string, string>
 }
 
 export interface MemorySourceRuntime {

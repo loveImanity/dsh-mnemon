@@ -1,5 +1,7 @@
 /** Experimental fork capability; absence means custom Host review is unsupported. */
 export const experimentalIdleReviewPolicyVersion = 1
+/** This Host can execute an exact opt-in Source review action without a reviewer LLM. */
+export const experimentalSourceReviewExecutorVersion = 1
 /** This Host gates both named and generic original-text routes to foreground Agents. */
 export const experimentalMemorySourceToolVersion = 1
 export { reserveMemoryProjection } from './projection-reservation.ts'

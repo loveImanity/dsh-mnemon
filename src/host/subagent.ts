@@ -829,9 +829,21 @@ ${naturalRequest(request, target === undefined ? REQUEST_LABELS : TARGETED_WRITE
     try {
       const policy = lease.generation.strategy.definition.manifest.idleReviewPolicy
       if (policy !== undefined) {
-        if (!graph.config.writeEnabled || !this.runtimeSource.config.writeEnabled
-          || !this.availableTools(parent, ['mnemon_view_action']).length) return false
+        if (!graph.config.writeEnabled || !this.runtimeSource.config.writeEnabled) return false
         const instances = lease.generation.sourceInstances()
+        if (policy.sourceExecutor !== undefined) {
+          const selected = policy.sourceExecutor
+          const matches = instances.filter(source => source.sourceTypeId === selected.sourceTypeId)
+          if (!policy.targets.some(target => target.sourceTypeId === selected.sourceTypeId && target.actions.includes(selected.actionId))
+            || !allowsParticipation(graph.config, selected.sourceTypeId, 'write', 'automatic')
+            || !allowsParticipation(this.runtimeSource.config, selected.sourceTypeId, 'write', 'automatic')
+            || matches.length !== 1 || typeof lease.generation.sourceRuntime(matches[0]!.sourceInstanceKey)?.mutate !== 'function') return false
+          const turn = graph.composableTurns.activeTurn(parent.id)
+          return turn === undefined || turn.view.runtimeGeneration === lease.generation.id
+            && resolveReviewPolicy(policy, turn.view, instances, (type, operation) => allowsParticipation(graph.config, type, operation, 'automatic')
+              && allowsParticipation(this.runtimeSource.config, type, operation, 'automatic'))?.executor !== undefined
+        }
+        if (!this.availableTools(parent, ['mnemon_view_action']).length) return false
         return policy.targets.some(target => target.actions.length > 0
           && allowsParticipation(graph.config, target.sourceTypeId, 'write', 'automatic')
           && allowsParticipation(this.runtimeSource.config, target.sourceTypeId, 'write', 'automatic')
@@ -864,13 +876,17 @@ ${naturalRequest(request, target === undefined ? REQUEST_LABELS : TARGETED_WRITE
     })
   }
 
-  async review(parent: HostAgent, signal: AbortSignal, admission?: () => void): Promise<DelegatedWriteResult | { delegated: false; action: 'skipped'; summary: string; documentIds: string[] }> {
+  async review(parent: HostAgent, signal: AbortSignal, admission?: () => void): Promise<DelegatedWriteResult | { delegated: false; action: 'skipped' | 'committed'; summary: string; documentIds: string[] }> {
     const config = this.runtimeSource.config.idleReview
     if (idleReviewBlockReason(parent, config.agentTeams) !== undefined) return { delegated: false, action: 'skipped', summary: 'Idle review is paused by the Agent Teams compatibility setting.', documentIds: [] }
     const skipped = { delegated: false as const, action: 'skipped' as const, summary: 'Idle review has no applicable writable Source target.', documentIds: [] }
     if (!this.canReview(parent)) return skipped
+    const policyLease = this.runtimeSource.forAgent(parent).memoryComposition.acquire()
+    let executorMode: boolean
+    try { executorMode = policyLease.generation.strategy.definition.manifest.idleReviewPolicy?.sourceExecutor !== undefined }
+    finally { policyLease.release() }
     let preferred = config.provider
-    if (preferred === 'fork') {
+    if (!executorMode && preferred === 'fork') {
       try { this.provider('fork') } catch (error) {
         if (config.fallback === 'skip') return { delegated: false, action: 'skipped', summary: 'Fork provider unavailable; idle review skipped.', documentIds: [] }
         preferred = 'spawn'
@@ -887,7 +903,47 @@ ${naturalRequest(request, target === undefined ? REQUEST_LABELS : TARGETED_WRITE
       const custom = declaration === undefined ? undefined : resolveReviewPolicy(declaration, view, instances,
         (type, operation) => allowsParticipation(execution.graph.config, type, operation, 'automatic')
           && allowsParticipation(this.runtimeSource.config, type, operation, 'automatic'))
+      if (executorMode && custom?.executor === undefined) return skipped
       if (declaration !== undefined && (custom === undefined || !execution.graph.config.writeEnabled || !this.runtimeSource.config.writeEnabled)) return skipped
+      if (custom?.executor !== undefined) {
+        const offer = custom.executor
+        const turn = execution.context
+        const evidence = reviewEvidence(parent.session, parent.id, config.maxContextChars)
+        if (evidence === undefined) return skipped
+        const authorize = () => {
+          execution.signal.throwIfAborted()
+          if (execution.graph.composableTurns.turn(turn.turnId) !== turn) throw new Error('Memory review belongs to an ended turn')
+          if (execution.graph.memoryComposition.current() !== generation) return false
+          const current = generation.strategy.definition.manifest.idleReviewPolicy
+          return execution.graph.config.writeEnabled && this.runtimeSource.config.writeEnabled && current !== undefined
+            && resolveReviewPolicy(current, turn.view, generation.sourceInstances(), (type, operation) =>
+              allowsParticipation(execution.graph.config, type, operation, 'automatic')
+              && allowsParticipation(this.runtimeSource.config, type, operation, 'automatic'))?.executor?.id === offer.id
+        }
+        this.counters.reviews += 1
+        try {
+          const selectedKeys = new Set([...view.readGrants.map(grant => grant.sourceInstanceKey), ...view.actionOffers.map(action => action.sourceInstanceKey)])
+          const sourceTypes = [...new Set(instances.filter(source => selectedKeys.has(source.sourceInstanceKey)
+            && !view.readGrants.some(grant => grant.sourceInstanceKey === source.sourceInstanceKey && optionalObject(grant.value)?.writable === false)
+            && allowsParticipation(execution.graph.config, source.sourceTypeId, 'write', 'automatic')
+            && allowsParticipation(this.runtimeSource.config, source.sourceTypeId, 'write', 'automatic')).map(source => source.sourceTypeId))].sort()
+          const sourcePrincipals = Object.fromEntries(sourceTypes.flatMap(type => {
+            const grants = view.readGrants.filter(grant => instances.some(source => source.sourceInstanceKey === grant.sourceInstanceKey && source.sourceTypeId === type))
+            if (grants.length !== 1) return []
+            const principal = optionalObject(grants[0]!.value)?.principalId
+            return typeof principal === 'string' && principal.length > 0 ? [[type, principal]] : []
+          }))
+          const receipt = await execution.graph.composableTurns.executeAction(turn.turnId, offer.id, {}, authorize, execution.signal, { review: evidence, sourceTypes, sourcePrincipals })
+          execution.signal.throwIfAborted()
+          const details = optionalObject(receipt.details)
+          if (receipt.status !== 'succeeded' || receipt.completion !== 'committed'
+            || !['applied', 'skipped', 'failed'].every(key => Number.isSafeInteger(details?.[key]) && Number(details?.[key]) >= 0)
+            || Number(details?.failed) > 0) throw new Error('Idle Source review requires a committed receipt with nonnegative applied/skipped/failed counts and no failed operations')
+          const applied = Number(details!.applied), skippedCount = Number(details!.skipped)
+          return { delegated: false, action: applied > 0 ? 'committed' : 'skipped',
+            summary: `Source review applied ${applied} and skipped ${skippedCount} operations.`, documentIds: [] }
+        } catch (error) { this.counters.failures += 1; throw error }
+      }
       const tools = custom === undefined ? this.reviewTools(parent).filter(tool => {
         if (tool === 'mnemon_document_search') return true
         const entry = memoryTool(tool)!
