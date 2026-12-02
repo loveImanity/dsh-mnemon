@@ -1069,12 +1069,16 @@ export class MnemonLifecycle {
       const catalog = await this.taskAgentModels(true, sessionId)
       return { ...catalog, failures: catalog.failures.map(({ id, name }) => ({ id, name, message: 'model directory unavailable' })) }
     }),
-    resolve: (request = {}) => taskModelOperation(request.signal, async () => {
-      const config = await this.extractionRoute(request)
-      const pin = Object.freeze({ provider: config.provider, model: config.model })
-      this.taskModelPins.set(pin, { config, explicit: this.isExplicitExtractionRoute(request.modelOverride) })
-      return pin
-    }),
+    resolve: (request = {}) => {
+      const options = { ...request }
+      const explicit = this.isExplicitExtractionRoute(options.modelOverride)
+      return taskModelOperation(options.signal, async () => {
+        const config = await this.extractionRoute(options)
+        const pin = Object.freeze({ provider: config.provider, model: config.model })
+        this.taskModelPins.set(pin, { config, explicit })
+        return pin
+      })
+    },
     extract: async request => {
       request.signal.throwIfAborted()
       const deadline = new AbortController()

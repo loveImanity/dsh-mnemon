@@ -189,6 +189,22 @@ describe('Mnemon Host membridge task models', () => {
     expect(provider.listModels.mock.calls).toEqual([['other'], ['other'], ['other'], ['other']])
   })
 
+  it('does not turn an explicit pin into a follow pin if its request changes during listing', async () => {
+    const { provider, models } = await host()
+    const options: { modelOverride?: Model } = { modelOverride: { provider: 'other', model: 'selected' } }
+    const loading = Promise.withResolvers<void>()
+    const listed = Promise.withResolvers<Awaited<ReturnType<typeof provider.listModels>>>()
+    provider.listModels.mockImplementationOnce(() => { loading.resolve(); return listed.promise })
+    const pending = models.resolve(options)
+    await loading.promise
+    delete options.modelOverride
+    listed.resolve([{ provider: 'other', id: 'selected', name: 'Selected', description: 'Fixture model' }])
+    const pin = await pending
+    provider.listModels.mockResolvedValueOnce([])
+    await expect(models.extract(request({ modelOverride: pin }))).rejects.toThrow(/model override/i)
+    expect(provider.prepareCall).not.toHaveBeenCalled()
+  })
+
   it('rejects a session from a different observable workspace before dispatch', async () => {
     const { provider, models } = await host({ taskAgentModel: { mode: 'inherit', followConversation: true } })
     provider.setSessionWorkspace('F:/different-workspace')
