@@ -19,7 +19,7 @@ import { managedSourceTypeId, sourcePageEntryId, stoppedSourceTypeId, useWorkspa
 import { requestComponentPage } from './component-page-request.ts'
 import { translateFor, type MnemonTranslate } from "./locales.ts"
 
-import { MNEMON_SOURCE_PAGE_SLOT, type MemorySourcePageDirectory, type MemorySourcePageEntry } from "./source-pages.tsx"
+import { MNEMON_SOURCE_PAGE_SLOT, type MemorySourcePageDirectory, type MemorySourcePageEntry, type MemorySourcePageProps } from "./source-pages.tsx"
 import type { MnemonActionSeat } from './action-seat.ts'
 import type { MnemonChangeSignal } from './change-signal.ts'
 import type { MnemonDisplayMode } from '../host/protocol.ts'
@@ -376,8 +376,20 @@ function MnemonWorkspace({ connection, settingsScope, sessionId, workspaceId, wo
   const focusPage = focusType === undefined || disabledTypes.has(focusType) ? undefined : sourcePageEntries.find(entry => entry.navigation?.primary ?? true)
   const home: Page = focusPage === undefined ? 'status' : `source:${focusPage.id}`
   const accepts = useCallback((target: string): boolean => target === 'status' ? focusType === undefined : shows(target.split('/')[0]!), [focusType, shows])
-  const { page, navigationInput, openTab, sourceNavigationEntries } = useWorkspaceNavigation({
-    sessionId, viewContextKey: surfaceScopeKey, resetViewportScroll, sourceCatalog, sourcePageEntries, visibleSourcePages, managedSourceTypes, stoppedTypes, disabledTypes, dashboard, sourceName, showWorkspaceToast, accepts, home,
+  const nestedParents = useMemo(() => {
+    const mapping = new Map<string, string>()
+    const packages = (sourceTypeId: string) => new Set(sourceInstances.filter(source => source.sourceTypeId === sourceTypeId).map(source => source.packageName))
+    for (const child of visibleSourcePages) {
+      const parent = visibleSourcePages.find(entry => entry.id === child.navigation?.nestedUnder)
+      if (parent === undefined || parent.navigation?.nestedUnder !== undefined || parent.sourceTypeId === child.sourceTypeId || disabledTypes.has(parent.sourceTypeId)) continue
+      const childPackages = packages(child.sourceTypeId)
+      const parentPackages = packages(parent.sourceTypeId)
+      if (childPackages.size === 1 && parentPackages.size === 1 && childPackages.has([...parentPackages][0]!)) mapping.set(child.id, parent.id)
+    }
+    return mapping
+  }, [visibleSourcePages, sourceInstances, disabledTypes])
+  const { page, nestedPageId, navigationInput, openTab, sourceNavigationEntries } = useWorkspaceNavigation({
+    sessionId, viewContextKey: surfaceScopeKey, resetViewportScroll, sourceCatalog, sourcePageEntries, visibleSourcePages, nestedParents, managedSourceTypes, stoppedTypes, disabledTypes, dashboard, sourceName, showWorkspaceToast, accepts, home,
   })
   const focused = focusType !== undefined
   const wantsFullStatus = !focused && page === 'status'
@@ -489,11 +501,22 @@ function MnemonWorkspace({ connection, settingsScope, sessionId, workspaceId, wo
     const skillsPreferences = sourceTypeId !== SKILLS_SOURCE_TYPE ? undefined : memoSkillsPreferences
     const openSettings = openConfiguration === undefined ? undefined : (section?: string) => { requestComponentPage(selected.packageName, section); openConfiguration() }
     const preferences = skillsPreferences ?? (!isDefaultSourceInstance(selected.sourceInstanceKey, 'memory-spaces') ? undefined : memoMemorySpacesPreferences)
+    const nestedSources: NonNullable<MemorySourcePageProps['nestedSources']> = Object.fromEntries(visibleSourcePages.flatMap(child => {
+      if (nestedParents.get(child.id) !== entryId || disabledTypes.has(child.sourceTypeId)) return []
+      const childInstances = instancesFor(child.sourceTypeId)
+      const instance = childInstances.find(item => isDefaultSourceInstance(item.sourceInstanceKey, child.sourceTypeId)) ?? childInstances[0]
+      if (instance === undefined || instance.availability === 'unavailable') return []
+      const childManagement = sourceManagementClients.get(instance.sourceInstanceKey)
+      return [[child.sourceTypeId, { sourceInstanceKey: instance.sourceInstanceKey, writable: writeEnabled && instance.capabilities.includes('write'), active,
+        ...(childManagement === undefined ? {} : { management: childManagement }) }]]
+    }))
     return renderSlot(MNEMON_SOURCE_PAGE_SLOT, {
       sourceTypeId, sourceInstanceKey: selected.sourceInstanceKey, sourceInstances: instances, writable: writeEnabled, locale, active,
       ...(management === undefined ? {} : { management }),
       ...(sessionId === undefined ? {} : { sessionId }), ...(workspaceId === undefined ? {} : { workspaceId }),
-      ...(navigationInput?.page === entryId ? { navigationInput: navigationInput.value } : {}),
+      ...(Object.keys(nestedSources).length === 0 ? {} : { nestedSources }),
+      ...(nestedPageId === undefined ? {} : { nestedPageId }),
+      ...(navigationInput !== undefined && (navigationInput.page === entryId || navigationInput.page === nestedPageId) ? { navigationInput: navigationInput.value } : {}),
       ...(preferences === undefined ? {} : { preferences }), onRefresh: mutate, refreshKey, onResetScroll: resetViewportScroll, onRevealElement: revealElement,
       ...(onClose === undefined ? {} : { onReturnToConversation: onClose }),
       ...(openSettings === undefined ? {} : { onOpenSettings: openSettings }),

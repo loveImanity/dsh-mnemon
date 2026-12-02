@@ -202,6 +202,51 @@ describe('Source Client presentation conformance', () => {
     page(); owner()
   })
 
+  it.each([['same package', 'membridge-fixture', true, false], ['foreign package', 'unrelated-fixture', false, false], ['team disabled', 'membridge-fixture', true, true]] as const)(
+    'groups nested Source pages without borrowing another Source authority: %s', async (_case, teamPackage, grouped, disabled) => {
+      const sources = [
+        { sourceInstanceKey:'source:personal', sourceTypeId:'private-fixture', packageName:'membridge-fixture', capabilities:['read','write'] },
+        { sourceInstanceKey:'source:team', sourceTypeId:'team-fixture', packageName:teamPackage, capabilities:['read'] },
+        { sourceInstanceKey:'source:control', sourceTypeId:'control-fixture', packageName:'control-fixture', capabilities:['read'] },
+      ].map(source => ({ ...source, role:'fixture', availability:'ready', revision:'r1', management:{label:source.sourceTypeId} }))
+      const call = vi.fn(async (_channel:string, endpoint:string) => {
+        if (endpoint==='source-management-catalog') return {ok:true,value:{generationId:'gen',sources}}
+        if (endpoint==='status-summary'||endpoint==='status') return {ok:true,value:status}
+        if (endpoint==='source-management-read') return {ok:true,value:{revision:'r1',value:null}}
+        return {ok:false,error:{code:'bad-request',message:endpoint,details:{issues:[]}}}
+      })
+      const entries = [
+        {id:'private-fixture/cards',sourceTypeId:'private-fixture',pageId:'cards',label:'membridge',order:1,navigation:{useContributionLabel:true}},
+        {id:'team-fixture/cards',sourceTypeId:'team-fixture',pageId:'cards',label:'Team page',order:2,navigation:{nestedUnder:'private-fixture/cards'}},
+        {id:'control-fixture/cards',sourceTypeId:'control-fixture',pageId:'cards',label:'Control',order:3},
+      ]
+      const directory={getSnapshot:()=>entries,subscribe:()=>()=>{}}
+      const config=settingsScope<Config>({...settingsSnapshot,value:disabled?{memoryTopology:{layers:{'team-fixture':{enabled:false}}}}:{}})
+      let view: MemorySourcePageProps | undefined
+      const renderSlot=((_name:string, props:MemorySourcePageProps, options:{only?:string})=>{
+        if(options.only==='private-fixture/cards')view=props
+        return <div data-testid="selected-page">{options.only}</div>
+      }) as never
+      render(<MnemonWorkbench connection={{rpc:{call},isLoopback:true} as never} settingsScope={config}
+        workspaceId="workspace-1" sessionId="session-1" t={translateEn} locale="en" sourcePageDirectory={directory} renderSlot={renderSlot}/>)
+      fireEvent.click(await screen.findByRole('tab',{name:'membridge'}))
+      expect(screen.getByRole('tab',{name:'Control'})).toBeTruthy()
+      if(grouped) expect(screen.queryByRole('tab',{name:'Team page'})).toBeNull()
+      else expect(screen.getByRole('tab',{name:'Team page'})).toBeTruthy()
+      const child=view?.nestedSources?.['team-fixture']
+      if(!grouped||disabled) expect(child?.management).toBeUndefined()
+      else {
+        expect(child?.management?.sourceInstanceKey).toBe('source:team')
+        expect(child?.writable).toBe(false)
+        await child!.management!.read('inspect',{})
+        expect(call).toHaveBeenLastCalledWith(expect.anything(),'source-management-read',expect.objectContaining({sourceInstanceKey:'source:team',workspaceId:'workspace-1'}))
+        act(()=>dispatchMnemonAnchor({sessionId:'session-1',page:'team-fixture/cards'}))
+        await waitFor(()=>expect(view?.nestedPageId).toBe('team-fixture/cards'))
+        expect(screen.getByTestId('selected-page').textContent).toBe('private-fixture/cards')
+      }
+    },
+  )
+
   it('routes one type-level page across authorized instances without exposing the raw transport', async () => {
     const calls: Array<{ channel: string; endpoint: string; payload: Record<string, unknown> }> = []
     const sourceCatalog = {

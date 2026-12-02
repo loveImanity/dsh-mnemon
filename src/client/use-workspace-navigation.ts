@@ -58,6 +58,7 @@ export function useWorkspaceNavigation(options: {
   sourceCatalog: MemorySourceManagementCatalog | null
   sourcePageEntries: readonly MemorySourcePageEntry[]
   visibleSourcePages: readonly MemorySourcePageEntry[]
+  nestedParents: ReadonlyMap<string, string>
   managedSourceTypes: ReadonlyArray<readonly [string, readonly MemorySourceManagementInstance[]]>
   stoppedTypes: ReadonlySet<string>
   disabledTypes: ReadonlySet<string>
@@ -68,11 +69,12 @@ export function useWorkspaceNavigation(options: {
   home?: Page
 }): {
   page: Page
+  nestedPageId: string | undefined
   navigationInput: { page: string; value: JsonValue } | undefined
   openTab: (next: Page) => void
   sourceNavigationEntries: SourceNavigationEntry[]
 } {
-  const { sessionId, viewContextKey, resetViewportScroll, sourceCatalog, sourcePageEntries, visibleSourcePages, managedSourceTypes, stoppedTypes, disabledTypes, dashboard, sourceName, showWorkspaceToast, accepts, home = 'status' } = options
+  const { sessionId, viewContextKey, resetViewportScroll, sourceCatalog, sourcePageEntries, visibleSourcePages, nestedParents, managedSourceTypes, stoppedTypes, disabledTypes, dashboard, sourceName, showWorkspaceToast, accepts, home = 'status' } = options
   const t = useT()
   const [page, setPage] = useState<Page>(home)
   const isDisabled = useCallback((target: Page) => {
@@ -98,11 +100,13 @@ export function useWorkspaceNavigation(options: {
       named.add(sourceTypeId)
       return sourceName(sourceTypeId, label)
     }
+    const nestedTypes = new Set(sourcePageEntries.filter(entry => nestedParents.has(entry.id)).map(entry => entry.sourceTypeId))
     for (const entry of sourcePageEntries) {
+      if (nestedParents.has(entry.id)) continue
       const primary = entry.navigation?.primary ?? true
       if (visibleSourcePages.includes(entry)) {
         entries.push({
-          id: entry.id, page: sourcePage(entry.id), sourceTypeId: entry.sourceTypeId, label: primary ? tabName(entry.sourceTypeId, entry.label) : entry.label,
+          id: entry.id, page: sourcePage(entry.id), sourceTypeId: entry.sourceTypeId, label: primary && !entry.navigation?.useContributionLabel ? tabName(entry.sourceTypeId, entry.label) : entry.label,
           detail: entry.navigation?.detail ?? entry.sourceTypeId, group: entry.navigation?.group ?? 'sources',
           glyph: entry.navigation?.glyph ?? '◇', primary,
         })
@@ -112,14 +116,14 @@ export function useWorkspaceNavigation(options: {
       }
     }
     for (const sourceTypeId of stoppedTypes) {
-      if (!stoppedShown.has(sourceTypeId) && dashboard !== null && sourceOf(dashboard, sourceTypeId) !== undefined) entries.push(stopped(sourceTypeId, sourceName(sourceTypeId)))
+      if (!nestedTypes.has(sourceTypeId) && !stoppedShown.has(sourceTypeId) && dashboard !== null && sourceOf(dashboard, sourceTypeId) !== undefined) entries.push(stopped(sourceTypeId, sourceName(sourceTypeId)))
     }
-    entries.push(...managedSourceTypes.map(([sourceTypeId, instances]) => ({
+    entries.push(...managedSourceTypes.filter(([sourceTypeId]) => !nestedTypes.has(sourceTypeId)).map(([sourceTypeId, instances]) => ({
       id: 'management:' + sourceTypeId, page: managedSourcePage(sourceTypeId), sourceTypeId,
       label: sourceName(sourceTypeId, instances[0]!.management.label), detail: sourceTypeId, group: 'sources' as const, glyph: '◇', primary: true,
     })))
     return entries.filter(entry => entry.sourceTypeId === undefined || !disabledTypes.has(entry.sourceTypeId))
-  }, [dashboard, disabledTypes, managedSourceTypes, sourceName, sourcePageEntries, stoppedTypes, visibleSourcePages])
+  }, [dashboard, disabledTypes, managedSourceTypes, nestedParents, sourceName, sourcePageEntries, stoppedTypes, visibleSourcePages])
 
   useEffect(() => {
     if (isDisabled(page)) {
@@ -160,5 +164,8 @@ export function useWorkspaceNavigation(options: {
     if (held !== null) applyAnchor(held)
     return subscribeMnemonAnchor(sessionId, applyAnchor, accepts)
   }, [sessionId, applyAnchor, accepts])
-  return { page: isDisabled(page) ? home : page, navigationInput, openTab, sourceNavigationEntries }
+  const actual = isDisabled(page) ? home : page
+  const child = sourcePageEntryId(actual)
+  const parent = child === undefined ? undefined : nestedParents.get(child)
+  return { page: parent === undefined ? actual : sourcePage(parent), nestedPageId: parent === undefined ? undefined : child, navigationInput, openTab, sourceNavigationEntries }
 }

@@ -35,6 +35,9 @@ interface MemorySourcePageDirectoryContext {
 }
 
 export interface MemorySourcePageNavigation {
+  /** Nest this page only while a same-package parent is present in this workspace. */
+  nestedUnder?: string
+  useContributionLabel?: boolean
   stickyHeader?: boolean
   group?: 'storage' | 'tools' | 'sources'
   primary?: boolean

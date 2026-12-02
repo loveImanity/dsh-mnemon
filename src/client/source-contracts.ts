@@ -19,6 +19,13 @@ export interface MemorySourcePageProps {
   sourceInstanceKey?: string
   sourceInstances: readonly MemorySourcePageInstance[]
   management?: MnemonSourceManagementClient
+  nestedPageId?: string
+  nestedSources?: Readonly<Record<string, {
+    management?: MnemonSourceManagementClient
+    sourceInstanceKey: string
+    writable: boolean
+    active: boolean
+  }>>
   writable?: boolean
   active?: boolean
   sessionId?: string
