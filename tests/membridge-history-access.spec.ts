@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -142,6 +142,17 @@ describe('MemBridge history Host access', () => {
     const access = createMembridgeHistoryAccess(f.runtime)(f.root, 'read')
     expect(() => access.assert(PERSONAL)).not.toThrow()
     f.config.excludedWorkspaces.push(f.root)
+    expect(() => access.assert(PERSONAL)).toThrow(/excludedWorkspaces/)
+  })
+
+  it('keeps explicitly excluded history blocked after its workspace directory is deleted', () => {
+    const f = fixture()
+    mkdirSync(f.workspace)
+    const access = createMembridgeHistoryAccess(f.runtime)(f.workspace, 'read')
+    f.config.excludedWorkspaces.push(`${f.workspace}/.`)
+    expect(() => access.assert(PERSONAL)).toThrow(/excludedWorkspaces/)
+    rmdirSync(f.workspace)
+    expect(f.runtime.workspaceParticipation(f.workspace)).toMatchObject({ excluded: false, reason: 'workspace-unavailable' })
     expect(() => access.assert(PERSONAL)).toThrow(/excludedWorkspaces/)
   })
 

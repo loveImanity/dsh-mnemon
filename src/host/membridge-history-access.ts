@@ -1,10 +1,21 @@
 import { isAbsolute, parse } from 'node:path'
+import { canonicalWorkspacePath } from '../sdk/workspace-storage.ts'
 import { assertParticipation } from './access.ts'
+import { expandUserPath } from './config/paths.ts'
 import type { LiveMnemonRuntime } from './runtime.ts'
 import { WORKSPACE_MEMORY_EXCLUDED } from './workspace-exclusion.ts'
 
 type HistorySourceType = 'personal-memory-v2' | 'team-memory-v2'
 type HistoryCapability = 'read' | 'write'
+
+function matchesHistoricalExclusion(workspacePath: string, exclusions: readonly string[]): boolean {
+  // The normal policy intentionally requires existing directories; persisted history does not.
+  const workspace = canonicalWorkspacePath(workspacePath)
+  return exclusions.some((entry) => {
+    try { return canonicalWorkspacePath(expandUserPath(entry.trim())) === workspace }
+    catch { return false } // Ignore invalid exclusion entries, as the normal policy does.
+  })
+}
 
 /** The Host caller must authenticate the local owner and resolve the directory from native history first. */
 export function createMembridgeHistoryAccess(runtime: LiveMnemonRuntime) {
@@ -27,9 +38,13 @@ export function createMembridgeHistoryAccess(runtime: LiveMnemonRuntime) {
           throw new Error('MemBridge history memory composition changed')
         }
         if (generation === undefined) throw new Error('No Serving memory generation is available for MemBridge history')
-        if (runtime.workspaceParticipation(workspacePath).excluded) throw new Error(WORKSPACE_MEMORY_EXCLUDED)
-
         const config = graph.config
+        const participation = runtime.workspaceParticipation(workspacePath)
+        if (participation.excluded || (participation.reason === 'workspace-unavailable'
+          && matchesHistoricalExclusion(workspacePath, config.excludedWorkspaces))) {
+          throw new Error(WORKSPACE_MEMORY_EXCLUDED)
+        }
+
         if (capability === 'write' && !config.writeEnabled) throw new Error('dsh-mnemon is configured read-only (writeEnabled: false)')
         if (config.memoryTopology.layers[sourceTypeId]?.enabled === false) {
           throw new Error(`Memory layer ${sourceTypeId} is off; turn it on to read or change it`)
