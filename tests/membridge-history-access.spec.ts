@@ -156,6 +156,14 @@ describe('MemBridge history Host access', () => {
     expect(() => access.assert(PERSONAL)).toThrow(/excludedWorkspaces/)
   })
 
+  it.runIf(process.platform === 'win32')('matches the casing of deleted workspace exclusions conservatively on Windows', () => {
+    const f = fixture()
+    f.config.excludedWorkspaces.push(join(f.root, 'REMOVED WORKSPACE'))
+    const access = createMembridgeHistoryAccess(f.runtime)(f.workspace, 'read')
+    expect(existsSync(f.workspace)).toBe(false)
+    expect(() => access.assert(PERSONAL)).toThrow(/excludedWorkspaces/)
+  })
+
   it('rechecks matching layer enablement without blocking the other Source', () => {
     const f = fixture()
     const access = createMembridgeHistoryAccess(f.runtime)(f.workspace, 'read')

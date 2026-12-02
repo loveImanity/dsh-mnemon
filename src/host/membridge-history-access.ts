@@ -11,9 +11,14 @@ type HistoryCapability = 'read' | 'write'
 function matchesHistoricalExclusion(workspacePath: string, exclusions: readonly string[]): boolean {
   // The normal policy intentionally requires existing directories; persisted history does not.
   const workspace = canonicalWorkspacePath(workspacePath)
+  // Missing suffixes retain their input casing. Prefer denial on Windows if only casing differs.
+  const onWindows = process.platform === 'win32'
+  const workspaceKey = onWindows ? workspace.toUpperCase() : workspace
   return exclusions.some((entry) => {
-    try { return canonicalWorkspacePath(expandUserPath(entry.trim())) === workspace }
-    catch { return false } // Ignore invalid exclusion entries, as the normal policy does.
+    try {
+      const candidate = canonicalWorkspacePath(expandUserPath(entry.trim()))
+      return (onWindows ? candidate.toUpperCase() : candidate) === workspaceKey
+    } catch { return false } // Ignore invalid exclusion entries, as the normal policy does.
   })
 }
 
