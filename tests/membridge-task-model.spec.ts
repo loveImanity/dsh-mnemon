@@ -249,6 +249,44 @@ describe('Mnemon Host membridge task models', () => {
     expect(provider.stream).not.toHaveBeenCalled()
   })
 
+  it('awaits the trusted guard after preparation and never dispatches on rejection', async () => {
+    const { provider, models } = await host()
+    const deny = new Error('egress revoked')
+    const beforeDispatch = vi.fn(async (signal: AbortSignal) => {
+      expect(provider.prepareCall).toHaveBeenCalledOnce()
+      expect(provider.stream).not.toHaveBeenCalled()
+      expect(signal).toBe(provider.prepareCall.mock.calls[0]?.[1])
+      throw deny
+    })
+    expect(models).toHaveProperty('supportsBeforeDispatch', true)
+    await expect(models.extract({ ...request(), beforeDispatch } as ExtractRequest)).rejects.toBe(deny)
+    expect(beforeDispatch).toHaveBeenCalledOnce()
+    expect(provider.stream).not.toHaveBeenCalled()
+  })
+
+  it('rechecks the live route after an asynchronous trusted guard', async () => {
+    const { provider, models } = await host()
+    const beforeDispatch = async () => { await Promise.resolve(); provider.listProviders.mockReturnValue([]) }
+    await expect(models.extract({ ...request(), beforeDispatch } as ExtractRequest)).rejects.toThrow(/provider.*unavailable/i)
+    expect(provider.stream).not.toHaveBeenCalled()
+  })
+
+  it('does not stream if a trusted guard completes after the extraction deadline', async () => {
+    const { provider, models } = await host()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const release = Promise.withResolvers<void>()
+    const beforeDispatch = vi.fn((_signal: AbortSignal) => release.promise)
+    try {
+      const result = models.extract({ ...request(), beforeDispatch } as ExtractRequest).catch(error => error)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(await result).toMatchObject({ message: 'model extraction timed out' })
+      expect(beforeDispatch.mock.calls[0]?.[0].aborted).toBe(true)
+      release.resolve()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(provider.stream).not.toHaveBeenCalled()
+    } finally { vi.useRealTimers() }
+  })
+
   it('fails when no model is routed', async () => {
     const { provider, models } = await host()
     provider.setDefault('', '')

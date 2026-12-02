@@ -1065,6 +1065,7 @@ export class MnemonLifecycle {
   private skillEvolution: SkillEvolution | undefined
   private readonly taskModelPins = new WeakMap<MemoryTaskModelRoute, { config: TaskCallConfig; explicit: boolean }>()
   readonly taskModelsV1 = Object.freeze<MnemonTaskModelsV1>({
+    supportsBeforeDispatch: true,
     catalog: ({ sessionId, signal } = {}) => taskModelOperation(signal, async () => {
       const catalog = await this.taskAgentModels(true, sessionId)
       return { ...catalog, failures: catalog.failures.map(({ id, name }) => ({ id, name, message: 'model directory unavailable' })) }
@@ -1307,6 +1308,10 @@ export class MnemonLifecycle {
     catch { signal.throwIfAborted(); throw new Error('model preparation failed') }
     signal.throwIfAborted()
     if (this.isExplicitExtractionRoute(request.modelOverride)) await this.assertListedExtractionRoute(route, signal)
+    signal.throwIfAborted()
+    const permission = request.beforeDispatch?.(signal)
+    if (permission !== undefined) await permission
+    signal.throwIfAborted()
     // Preparation binds a registration, not its continued availability; check
     // the live route and observable project again before handing off evidence.
     this.assertExtractionProvider(route)

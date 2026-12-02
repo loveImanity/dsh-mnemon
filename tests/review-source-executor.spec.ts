@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { MemoryRuntime } from '../src/core/runtime.ts'
 import type { MemoryIdleReviewPolicy, MemoryJsonValue, MemoryMutationCompletion, MemoryStrategyDefinition, MemorySourceRuntime } from '../src/core/contracts/index.ts'
 import { createMemoryMutationReceipt, defineMemorySource, defineMemoryStrategy } from '../src/sdk/index.ts'
@@ -49,13 +52,15 @@ function fixture(options: { details?: MemoryJsonValue; completion?: MemoryMutati
     manifest: { apiVersion: 'dsh-mnemon/v1', kind: 'source', typeId: 'team', packageName: 'test-team', role: 'fixture', capabilities: ['project'], consistency: 'exact-snapshot' },
     create: context => ({
       facts: () => ({ sourceInstanceKey: context.sourceInstanceKey, sourceTypeId: 'team', role: 'fixture', availability: 'ready', revision: 'r1', capabilities: ['project'], routeIds: [], actionIds: [] }),
-      project: () => ({ fragments: [], readGrant: { id: 'team-grant-' + index, sourceInstanceKey: context.sourceInstanceKey, schema: 'fixture/v1', value: { principalId: 'team-alice', ...(options.teamWritable === undefined ? {} : { writable: options.teamWritable }) }, revision: 'r1', consistency: 'exact-snapshot' } }),
+      project: () => ({ fragments: [], readGrant: { id: 'team-grant-' + index, sourceInstanceKey: context.sourceInstanceKey, schema: 'fixture/v1', value: { principalId: 'team-alice', bindingFingerprint: 'team-binding-' + index, ...(options.teamWritable === undefined ? {} : { writable: options.teamWritable }) }, revision: 'r1', consistency: 'exact-snapshot' } }),
     }),
   })] }, { instanceId: 'team-source-' + index })
   const declaration: MemoryIdleReviewPolicy = policy()
   if (options.executor === false) delete declaration.sourceExecutor
   const releaseStrategy = extensions.service.installContributions({ strategies: [defineMemoryStrategy(strategy(declaration, options.team === 'unselected' ? ['team'] : []))] }, { instanceId: 'review-strategy' })
-  const graph = createRuntimeGraph(resolveConfig({ cliPath: '/fake/mnemon', storageScope: 'global', idleReview: { provider: 'fork', fallback: 'skip', silent: true } }), undefined, extensions)
+  const dir = mkdtempSync(join(tmpdir(), 'mnemon-source-executor-'))
+  releases.push(async () => { rmSync(dir, { recursive: true, force: true }) })
+  const graph = createRuntimeGraph(resolveConfig({ cliPath: '/fake/mnemon', storageScope: 'custom', dataDir: dir, idleReview: { provider: 'fork', fallback: 'skip', silent: true } }), undefined, extensions)
   const live = new LiveMnemonRuntime(graph, undefined, undefined, extensions)
   const events: HostSessionEvent[] = [
     { type: 'user/message', time: 100, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Remember this direct user fact.' }] } },
@@ -119,6 +124,41 @@ describe('experimental exact Source idle review executor', () => {
     expect(f.requests[0]?.context?.sourceTypes).toEqual(['distiller', 'team'])
     expect(f.requests[0]?.context?.sourcePrincipals).toEqual({})
   })
+  it('exposes pinned fingerprints and authorizes only in-scope writes before settlement', async () => {
+    let authorize: ((type: string) => void) | undefined
+    const f = fixture({ team: 'selected', onMutate: async request => {
+      expect(request.context).toMatchObject({ sourceBindingFingerprints: { team: 'team-binding-0' } })
+      authorize = (request.context as { authorize?: (type: string) => void })?.authorize
+      expect(authorize).toBeTypeOf('function')
+      expect(() => authorize!('team')).not.toThrow()
+      expect(() => authorize!('foreign')).toThrow(/authoriz/i)
+      f.graph.config.memoryTopology.layers.team = { enabled: true, adapterIds: [], participation: { projection: 'automatic', recall: 'automatic', write: 'manual', maintenance: 'automatic' } }
+      expect(() => authorize!('team')).toThrow(/authoriz/i)
+      expect(() => authorize!('distiller')).not.toThrow()
+    } })
+    await expect(f.coordinator.review(f.agent, new AbortController().signal)).resolves.toMatchObject({ action: 'committed' })
+    expect(() => authorize!('distiller')).toThrow(/no longer active/i)
+  })
+
+  it('reauthorizes an in-flight action against workspace exclusion and turn lifetime', async () => {
+    const f = fixture({ onMutate: async request => {
+      const authorize = (request.context as { authorize?: (type: string) => void })?.authorize
+      expect(authorize).toBeTypeOf('function')
+      const participation = vi.spyOn(f.live, 'memoryParticipation').mockReturnValueOnce({ excluded: true })
+      try { expect(() => authorize!('distiller')).toThrow(/disabled for this workspace/i) }
+      finally { participation.mockRestore() }
+      f.graph.composableTurns.endTurn(f.graph.composableTurns.activeTurn(f.agent.id)!.turnId)
+      expect(() => authorize!('distiller')).toThrow(/ended turn/i)
+    } })
+    await f.coordinator.review(f.agent, new AbortController().signal)
+  })
+
+  it('omits a binding fingerprint for ambiguous grants', async () => {
+    const f = fixture({ team: 'selected', duplicateTeam: true })
+    await f.coordinator.review(f.agent, new AbortController().signal)
+    expect(f.requests[0]?.context).toMatchObject({ sourceBindingFingerprints: {} })
+  })
+
   it('reports skipped from successful zero-applied receipts, ignoring success prose', async () => {
     const f = fixture({ details: { applied: 0, skipped: 2, failed: 0, summary: 'committed all memories' } })
     await expect(f.coordinator.review(f.agent, new AbortController().signal)).resolves.toMatchObject({ delegated: false, action: 'skipped' })

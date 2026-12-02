@@ -893,12 +893,23 @@ export class MemoryCompositionGeneration {
     if (source?.runtime.mutate === undefined) throw new Error(`memory Source cannot execute ActionOffer: ${offer.sourceInstanceKey}`)
     signal?.throwIfAborted()
     const grant = view.readGrants.find(candidate => candidate.sourceInstanceKey === offer.sourceInstanceKey)
-    const receipt = await source.runtime.mutate({
-      view: this.sourceView(view, offer.sourceInstanceKey, execution), offer,
-      ...(grant === undefined ? {} : { grant }),
-      input: jsonClone(input, 'memory Action input'), ...(signal === undefined ? {} : { signal }),
-      ...(context === undefined ? {} : { context: jsonClone(context, 'Host memory Action context') }),
-    })
+    const { authorize: hostAuthorize, ...contextData } = context ?? {}
+    const actionContext = context === undefined ? undefined : jsonClone(contextData, 'Host memory Action context')
+    let active = true
+    const check = hostAuthorize === undefined ? undefined : (sourceTypeId: string) => {
+      if (!active) throw new Error('memory Action authorization is no longer active')
+      signal?.throwIfAborted()
+      hostAuthorize(sourceTypeId)
+    }
+    let receipt: MemoryMutationReceipt
+    try {
+      receipt = await source.runtime.mutate({
+        view: this.sourceView(view, offer.sourceInstanceKey, execution), offer,
+        ...(grant === undefined ? {} : { grant }),
+        input: jsonClone(input, 'memory Action input'), ...(signal === undefined ? {} : { signal }),
+        ...(actionContext === undefined ? {} : { context: check === undefined ? actionContext : { ...actionContext, authorize: check } }),
+      })
+    } finally { active = false }
     if (receipt.viewId !== view.id || receipt.offerId !== offer.id || receipt.sourceInstanceKey !== offer.sourceInstanceKey) {
       throw new Error('memory mutation Receipt is not bound to the requested ActionOffer')
     }

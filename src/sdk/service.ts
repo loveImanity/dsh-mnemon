@@ -40,6 +40,8 @@ export interface MemoryTaskExtractionRequest extends MemoryTaskModelRouteRequest
   instruction: string
   input: string
   signal: AbortSignal
+  /** Trusted in-process authorization, called immediately before dispatch with the effective deadline signal. */
+  beforeDispatch?: (signal: AbortSignal) => void | Promise<void>
 }
 
 export interface MemoryTaskExtractionResult {
@@ -50,6 +52,8 @@ export interface MemoryTaskExtractionResult {
 
 /** Host-only one-shot generation for MemBridge; not a remote or Agent interface. */
 export interface MnemonTaskModelsV1 {
+  /** Consumers requiring a late guard must check this marker before sending evidence. */
+  readonly supportsBeforeDispatch?: true
   catalog(options?: Pick<MemoryTaskModelRouteRequest, 'sessionId' | 'signal'>): Promise<TaskAgentModelCatalog>
   /** Capture the current route for a job. Pass this same object as modelOverride for every row. */
   resolve(options?: MemoryTaskModelRouteRequest): Promise<MemoryTaskModelRoute>

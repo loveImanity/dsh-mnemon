@@ -912,8 +912,10 @@ ${naturalRequest(request, target === undefined ? REQUEST_LABELS : TARGETED_WRITE
         if (evidence === undefined) return skipped
         const authorize = () => {
           execution.signal.throwIfAborted()
+          assertAgentMemoryIncluded(this.runtimeSource, parent)
           if (execution.graph.composableTurns.turn(turn.turnId) !== turn) throw new Error('Memory review belongs to an ended turn')
-          if (execution.graph.memoryComposition.current() !== generation) return false
+          if (execution.graph.memoryComposition.current() !== generation
+            || this.runtimeSource.forAgent(parent, { independent: true }).memoryComposition.current() !== generation) return false
           const current = generation.strategy.definition.manifest.idleReviewPolicy
           return execution.graph.config.writeEnabled && this.runtimeSource.config.writeEnabled && current !== undefined
             && resolveReviewPolicy(current, turn.view, generation.sourceInstances(), (type, operation) =>
@@ -927,13 +929,25 @@ ${naturalRequest(request, target === undefined ? REQUEST_LABELS : TARGETED_WRITE
             && !view.readGrants.some(grant => grant.sourceInstanceKey === source.sourceInstanceKey && optionalObject(grant.value)?.writable === false)
             && allowsParticipation(execution.graph.config, source.sourceTypeId, 'write', 'automatic')
             && allowsParticipation(this.runtimeSource.config, source.sourceTypeId, 'write', 'automatic')).map(source => source.sourceTypeId))].sort()
-          const sourcePrincipals = Object.fromEntries(sourceTypes.flatMap(type => {
+          const sourcePrincipals: Record<string, string> = Object.create(null)
+          const sourceBindingFingerprints: Record<string, string> = Object.create(null)
+          for (const type of sourceTypes) {
             const grants = view.readGrants.filter(grant => instances.some(source => source.sourceInstanceKey === grant.sourceInstanceKey && source.sourceTypeId === type))
-            if (grants.length !== 1) return []
-            const principal = optionalObject(grants[0]!.value)?.principalId
-            return typeof principal === 'string' && principal.length > 0 ? [[type, principal]] : []
-          }))
-          const receipt = await execution.graph.composableTurns.executeAction(turn.turnId, offer.id, {}, authorize, execution.signal, { review: evidence, sourceTypes, sourcePrincipals })
+            if (grants.length !== 1) continue
+            const value = optionalObject(grants[0]!.value)
+            if (typeof value?.principalId === 'string' && value.principalId.length > 0) sourcePrincipals[type] = value.principalId
+            if (typeof value?.bindingFingerprint === 'string' && value.bindingFingerprint.length > 0) sourceBindingFingerprints[type] = value.bindingFingerprint
+          }
+          const authorizeSource = (type: string): void => {
+            if (!authorize() || !sourceTypes.includes(type)
+              || !allowsParticipation(execution.graph.config, type, 'write', 'automatic')
+              || !allowsParticipation(this.runtimeSource.config, type, 'write', 'automatic')) {
+              throw new Error('memory Source is not currently authorized for native review')
+            }
+          }
+          const receipt = await execution.graph.composableTurns.executeAction(turn.turnId, offer.id, {}, authorize, execution.signal, {
+            review: evidence, sourceTypes, sourcePrincipals, sourceBindingFingerprints, authorize: authorizeSource,
+          })
           execution.signal.throwIfAborted()
           const details = optionalObject(receipt.details)
           if (receipt.status !== 'succeeded' || receipt.completion !== 'committed'
