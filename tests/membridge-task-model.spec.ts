@@ -148,7 +148,7 @@ describe('Mnemon Host membridge task models', () => {
     const req = request({ sessionId: 'private-session', modelOverride: { provider: 'other', model: 'selected' } })
     await models.extract(req)
     expect(provider.prepareCall).toHaveBeenCalledExactlyOnceWith({ provider: 'other', model: 'selected', maxTokens: expect.any(Number) }, expect.any(AbortSignal))
-    expect(provider.listModels).toHaveBeenCalledExactlyOnceWith('other')
+    expect(provider.listModels.mock.calls).toEqual([['other'], ['other']])
   })
 
   it.each([
@@ -186,7 +186,7 @@ describe('Mnemon Host membridge task models', () => {
     provider.listModels.mockResolvedValueOnce([])
     await expect(models.extract(request({ modelOverride: pin }))).rejects.toThrow(/model override/i)
     expect(provider.prepareCall).toHaveBeenCalledTimes(1)
-    expect(provider.listModels.mock.calls).toEqual([['other'], ['other'], ['other']])
+    expect(provider.listModels.mock.calls).toEqual([['other'], ['other'], ['other'], ['other']])
   })
 
   it('rejects a session from a different observable workspace before dispatch', async () => {
@@ -194,6 +194,37 @@ describe('Mnemon Host membridge task models', () => {
     provider.setSessionWorkspace('F:/different-workspace')
     await expect(models.extract(request({ sessionId: 'private-session', workspacePath: 'F:/fixture-workspace' }))).rejects.toThrow(/workspace.*match/i)
     expect(provider.prepareCall).not.toHaveBeenCalled()
+  })
+
+  it('rechecks the live workspace after model preparation, before dispatching evidence', async () => {
+    const { provider, models } = await host({ taskAgentModel: { mode: 'inherit', followConversation: true } })
+    provider.prepareCall.mockImplementationOnce(async route => {
+      provider.setSessionWorkspace('F:/changed-during-prepare')
+      return { config: { temperature: 0.1, ...route }, retryPolicy: {}, adapterDefaults: {}, stream: provider.stream }
+    })
+    await expect(models.extract(request({ sessionId: 'private-session', workspacePath: 'F:/fixture-workspace' }))).rejects.toThrow(/workspace.*match/i)
+    expect(provider.prepareCall).toHaveBeenCalledOnce()
+    expect(provider.stream).not.toHaveBeenCalled()
+  })
+
+  it('does not stream on a prepared provider that unregistered during preparation', async () => {
+    const { provider, models } = await host()
+    provider.prepareCall.mockImplementationOnce(async route => {
+      provider.listProviders.mockReturnValue([{ id: 'other', name: 'Other' }])
+      return { config: { temperature: 0.1, ...route }, retryPolicy: {}, adapterDefaults: {}, stream: provider.stream }
+    })
+    await expect(models.extract(request())).rejects.toThrow(/provider.*unavailable/i)
+    expect(provider.stream).not.toHaveBeenCalled()
+  })
+
+  it('does not stream on an explicit model delisted by its still-registered provider during preparation', async () => {
+    const { provider, models } = await host()
+    provider.prepareCall.mockImplementationOnce(async route => {
+      provider.listModels.mockResolvedValueOnce([])
+      return { config: { temperature: 0.1, ...route }, retryPolicy: {}, adapterDefaults: {}, stream: provider.stream }
+    })
+    await expect(models.extract(request({ modelOverride: { provider: 'other', model: 'selected' } }))).rejects.toThrow(/model override/i)
+    expect(provider.stream).not.toHaveBeenCalled()
   })
 
   it('fails when no model is routed', async () => {

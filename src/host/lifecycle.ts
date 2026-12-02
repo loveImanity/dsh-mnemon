@@ -1072,9 +1072,7 @@ export class MnemonLifecycle {
     resolve: (request = {}) => taskModelOperation(request.signal, async () => {
       const config = await this.extractionRoute(request)
       const pin = Object.freeze({ provider: config.provider, model: config.model })
-      const override = request.modelOverride
-      const explicit = override !== undefined && (this.taskModelPins.get(override)?.explicit ?? true)
-      this.taskModelPins.set(pin, { config, explicit })
+      this.taskModelPins.set(pin, { config, explicit: this.isExplicitExtractionRoute(request.modelOverride) })
       return pin
     }),
     extract: async request => {
@@ -1235,7 +1233,11 @@ export class MnemonLifecycle {
     }
   }
 
-  private async extractionRoute({ sessionId, workspacePath, modelOverride, signal }: MemoryTaskModelRouteRequest): Promise<TaskCallConfig> {
+  private isExplicitExtractionRoute(override: MemoryTaskModelRoute | undefined): boolean {
+    return override !== undefined && (this.taskModelPins.get(override)?.explicit ?? true)
+  }
+
+  private assertExtractionWorkspace(sessionId?: string, workspacePath?: string): void {
     const id = sessionId?.trim()
     const workspace = workspacePath?.trim()
     if (id && workspace) {
@@ -1245,18 +1247,33 @@ export class MnemonLifecycle {
         if (directoryKey(cwd) !== directoryKey(workspace)) throw new Error('task model workspace does not match the live session')
       }
     }
+  }
+
+  private async assertListedExtractionRoute(route: RoutedPick, signal?: AbortSignal): Promise<void> {
+    const llm = llmService(this.ctx.get('llm'))
+    let listed = false
+    try {
+      listed = llm !== undefined && llm.listProviders().some(provider => provider.id === route.provider)
+        && (await taskDirectoryModels(llm, route.provider)).some(model => model.id === route.model)
+    } catch { /* a missing or unavailable directory cannot authorize an override */ }
+    signal?.throwIfAborted()
+    if (!listed) throw new Error('task model override is not available in the DSH model directory')
+  }
+
+  private assertExtractionProvider(route: RoutedPick): void {
+    let registered = false
+    try { registered = llmService(this.ctx.get('llm'))?.listProviders().some(provider => provider.id === route.provider) === true }
+    catch { /* do not expose raw directory errors */ }
+    if (!registered) throw new Error('task model provider is unavailable')
+  }
+
+  private async extractionRoute({ sessionId, workspacePath, modelOverride, signal }: MemoryTaskModelRouteRequest): Promise<TaskCallConfig> {
+    this.assertExtractionWorkspace(sessionId, workspacePath)
     if (modelOverride !== undefined) {
       const pin = this.taskModelPins.get(modelOverride)
       if (pin !== undefined && !pin.explicit) return pin.config
       const route = pin?.config ?? taskOverride(modelOverride)
-      const llm = llmService(this.ctx.get('llm'))
-      let listed = false
-      try {
-        listed = llm !== undefined && llm.listProviders().some(provider => provider.id === route.provider)
-          && (await taskDirectoryModels(llm, route.provider)).some(model => model.id === route.model)
-      } catch { /* a missing or unavailable directory cannot authorize an override */ }
-      signal?.throwIfAborted()
-      if (!listed) throw new Error('task model override is not available in the DSH model directory')
+      await this.assertListedExtractionRoute(route, signal)
       return pin?.config ?? { ...route, maxTokens: TASK_MODEL_MAX_OUTPUT_TOKENS }
     }
     const route = this.taskAgentModelOptions(sessionId ?? '', workspacePath)
@@ -1284,6 +1301,12 @@ export class MnemonLifecycle {
     let prepared: Awaited<ReturnType<PreparedTaskLlm['prepareCall']>>
     try { prepared = await llm.prepareCall(route, signal) }
     catch { signal.throwIfAborted(); throw new Error('model preparation failed') }
+    signal.throwIfAborted()
+    if (this.isExplicitExtractionRoute(request.modelOverride)) await this.assertListedExtractionRoute(route, signal)
+    // Preparation binds a registration, not its continued availability; check
+    // the live route and observable project again before handing off evidence.
+    this.assertExtractionProvider(route)
+    this.assertExtractionWorkspace(request.sessionId, request.workspacePath)
     signal.throwIfAborted()
     const preparedCap = prepared.config.maxTokens
     const maxTokens = Number.isSafeInteger(preparedCap) && preparedCap > 0 ? Math.min(route.maxTokens, preparedCap) : route.maxTokens
