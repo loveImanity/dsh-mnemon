@@ -925,6 +925,7 @@ const TASK_MODEL_MAX_INPUT_BYTES = 256 * 1024
 const TASK_MODEL_MAX_OUTPUT_BYTES = 128 * 1024
 const TASK_MODEL_MAX_OUTPUT_TOKENS = 8192
 const TASK_MODEL_MAX_CHUNKS = 65_536
+const TASK_MODEL_TIMEOUT_MS = 60_000
 
 function taskOverride(value: unknown): MemoryTaskModelRoute {
   if (typeof value !== 'object' || value === null || Array.isArray(value)
@@ -960,15 +961,34 @@ async function taskDirectoryModels(llm: HostLlmService, provider: string) {
 }
 
 async function* extractionStream(open: () => AsyncIterable<StreamChunk>, signal: AbortSignal): AsyncGenerator<StreamChunk> {
-  try { yield* open() }
-  catch {
+  let iterator: AsyncIterator<StreamChunk> | undefined
+  let done = false
+  try {
+    iterator = open()[Symbol.asyncIterator]()
+    while (true) {
+      const next = await taskModelOperation(signal, () => iterator!.next())
+      if (next.done) { done = true; return }
+      yield next.value
+    }
+  } catch {
     signal.throwIfAborted()
     // Never relay adapter error details (they can include connection data).
     throw new Error('model extraction stream failed')
+  } finally {
+    if (!done) {
+      // Request cleanup even if next() is stalled. The outer deadline races
+      // this cleanup too: an adapter must not keep the caller waiting forever.
+      try { await iterator?.return?.() }
+      catch { signal.throwIfAborted(); throw new Error('model extraction stream cleanup failed') }
+    }
   }
 }
 
-async function readTaskExtraction(stream: AsyncIterable<StreamChunk>, signal: AbortSignal): Promise<MemoryTaskExtractionResult> {
+function validTokenCount(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0)
+}
+
+async function readTaskExtraction(stream: AsyncIterable<StreamChunk>, signal: AbortSignal, maxTokens: number): Promise<MemoryTaskExtractionResult> {
   type Partial = { type: 'text' | 'reasoning'; bytes: number; text: string; closed: boolean }
   const blocks = new Map<number, Partial>()
   let bytes = 0
@@ -990,9 +1010,9 @@ async function readTaskExtraction(stream: AsyncIterable<StreamChunk>, signal: Ab
     }
     if (chunk.type === 'usage') {
       const { inputTokens, outputTokens } = chunk.usage
-      if ([inputTokens, outputTokens].every(n => Number.isSafeInteger(n) && n >= 0 && !Object.is(n, -0))) {
-        if (outputTokens > TASK_MODEL_MAX_OUTPUT_TOKENS) throw new Error('model extraction output limit exceeded')
-        usage = { inputTokens, outputTokens }
+      if (validTokenCount(outputTokens)) {
+        if (outputTokens > maxTokens) throw new Error('model extraction output limit exceeded')
+        if (validTokenCount(inputTokens)) usage = { inputTokens, outputTokens }
       }
       continue
     }
@@ -1043,7 +1063,7 @@ export class MnemonLifecycle {
   private readonly taskAgentIds = new Set<string>()
   private readonly supervisedWritebacks = new Map<string, { content: string; result: Promise<SupervisedWritebackResult> }>()
   private skillEvolution: SkillEvolution | undefined
-  private readonly taskModelPins = new WeakMap<MemoryTaskModelRoute, TaskCallConfig>()
+  private readonly taskModelPins = new WeakMap<MemoryTaskModelRoute, { config: TaskCallConfig; explicit: boolean }>()
   readonly taskModelsV1 = Object.freeze<MnemonTaskModelsV1>({
     catalog: ({ sessionId, signal } = {}) => taskModelOperation(signal, async () => {
       const catalog = await this.taskAgentModels(true, sessionId)
@@ -1052,10 +1072,19 @@ export class MnemonLifecycle {
     resolve: (request = {}) => taskModelOperation(request.signal, async () => {
       const config = await this.extractionRoute(request)
       const pin = Object.freeze({ provider: config.provider, model: config.model })
-      this.taskModelPins.set(pin, config)
+      const override = request.modelOverride
+      const explicit = override !== undefined && (this.taskModelPins.get(override)?.explicit ?? true)
+      this.taskModelPins.set(pin, { config, explicit })
       return pin
     }),
-    extract: request => taskModelOperation(request.signal, () => this.extractTaskModel(request)),
+    extract: async request => {
+      request.signal.throwIfAborted()
+      const deadline = new AbortController()
+      const signal = AbortSignal.any([request.signal, deadline.signal])
+      const timeout = setTimeout(() => deadline.abort(new Error('model extraction timed out')), TASK_MODEL_TIMEOUT_MS)
+      try { return await taskModelOperation(signal, () => this.extractTaskModel({ ...request, signal })) }
+      finally { clearTimeout(timeout) }
+    },
   })
 
   constructor(
@@ -1207,10 +1236,19 @@ export class MnemonLifecycle {
   }
 
   private async extractionRoute({ sessionId, workspacePath, modelOverride, signal }: MemoryTaskModelRouteRequest): Promise<TaskCallConfig> {
+    const id = sessionId?.trim()
+    const workspace = workspacePath?.trim()
+    if (id && workspace) {
+      const cwd = this.ctx.agents.get(id)?.session.header?.cwd?.trim()
+      if (cwd) {
+        const directoryKey = (value: string) => process.platform === 'win32' ? resolve(value).toLowerCase() : resolve(value)
+        if (directoryKey(cwd) !== directoryKey(workspace)) throw new Error('task model workspace does not match the live session')
+      }
+    }
     if (modelOverride !== undefined) {
-      const pinned = this.taskModelPins.get(modelOverride)
-      if (pinned !== undefined) return pinned
-      const route = taskOverride(modelOverride)
+      const pin = this.taskModelPins.get(modelOverride)
+      if (pin !== undefined && !pin.explicit) return pin.config
+      const route = pin?.config ?? taskOverride(modelOverride)
       const llm = llmService(this.ctx.get('llm'))
       let listed = false
       try {
@@ -1219,7 +1257,7 @@ export class MnemonLifecycle {
       } catch { /* a missing or unavailable directory cannot authorize an override */ }
       signal?.throwIfAborted()
       if (!listed) throw new Error('task model override is not available in the DSH model directory')
-      return { ...route, maxTokens: TASK_MODEL_MAX_OUTPUT_TOKENS }
+      return pin?.config ?? { ...route, maxTokens: TASK_MODEL_MAX_OUTPUT_TOKENS }
     }
     const route = this.taskAgentModelOptions(sessionId ?? '', workspacePath)
     if (!route?.provider || !route.model) throw new Error('no task Agent provider/model is available for extraction')
@@ -1247,13 +1285,15 @@ export class MnemonLifecycle {
     try { prepared = await llm.prepareCall(route, signal) }
     catch { signal.throwIfAborted(); throw new Error('model preparation failed') }
     signal.throwIfAborted()
+    const preparedCap = prepared.config.maxTokens
+    const maxTokens = Number.isSafeInteger(preparedCap) && preparedCap > 0 ? Math.min(route.maxTokens, preparedCap) : route.maxTokens
     return readTaskExtraction(extractionStream(() => prepared.stream({
       ...prepared.config,
       system: instruction,
       messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
       tools: [],
       signal,
-    }), signal), signal)
+    }), signal), signal, maxTokens)
   }
 
   private availableAgent(workspaceRoot?: string): HostAgent | undefined {

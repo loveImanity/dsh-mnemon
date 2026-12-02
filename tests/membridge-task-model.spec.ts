@@ -19,6 +19,8 @@ const request = (overrides: Partial<ExtractRequest> = {}): ExtractRequest => ({
 function preparedProvider() {
   let main = { provider: 'shared', model: 'default' }
   let session = { provider: 'shared', model: 'conversation-A', reasoningEffort: 'high' }
+  let cwd = 'F:/fixture-workspace'
+  let maxTokens = 200_000
   const prior = [{ type: 'user/message', data: { text: 'Never include old conversation history' } }]
   const append = vi.fn((type: string, data: typeof prior[number]['data']) => { prior.push({ type, data }) })
   const snapshotEvents = vi.fn(() => prior)
@@ -39,8 +41,8 @@ function preparedProvider() {
     root.provide('settings', { writable: false, configure: () => () => undefined, describe: () => [] })
     root.provide('agents', {
       get: (id: string) => id === 'private-session' ? {
-        session: { requestHeader: () => ({ config: session }), snapshotEvents, append },
-        options: { provider: 'shared', model: 'old', maxTokens: 200_000 },
+        session: { header: { cwd }, requestHeader: () => ({ config: session }), snapshotEvents, append },
+        options: { provider: 'shared', model: 'old', maxTokens },
         inject: send, steer: send, followup: send,
       } : undefined,
       roots: () => [], create: createAgent,
@@ -53,6 +55,8 @@ function preparedProvider() {
     provide, stream, prepareCall, listModels, listProviders, createAgent, prior, snapshotEvents, append, send,
     setDefault: (provider: string, model: string) => { main = { provider, model } },
     setConversation: (model: string) => { session = { ...session, model } },
+    setSessionWorkspace: (directory: string) => { cwd = directory },
+    setSessionMaxTokens: (value: number) => { maxTokens = value },
   }
 }
 
@@ -114,7 +118,7 @@ describe('Mnemon Host membridge task models', () => {
     const [options] = provider.stream.mock.calls[0]!
     expect(options).toEqual({
       provider: 'shared', model: 'conversation-A', reasoningEffort: 'high', temperature: 0.1,
-      maxTokens: expect.any(Number), signal: req.signal, system: 'Extract supported facts.',
+      maxTokens: expect.any(Number), signal: provider.prepareCall.mock.calls[0]![1], system: 'Extract supported facts.',
       messages: [{ role: 'user', content: [{ type: 'text', text: 'One supplied evidence line.' }] }], tools: [],
     })
     expect(options.maxTokens).toBeLessThan(200_000)
@@ -143,7 +147,7 @@ describe('Mnemon Host membridge task models', () => {
     const { provider, models } = await host({ taskAgentModel: { mode: 'inherit', followConversation: true } })
     const req = request({ sessionId: 'private-session', modelOverride: { provider: 'other', model: 'selected' } })
     await models.extract(req)
-    expect(provider.prepareCall).toHaveBeenCalledExactlyOnceWith({ provider: 'other', model: 'selected', maxTokens: expect.any(Number) }, req.signal)
+    expect(provider.prepareCall).toHaveBeenCalledExactlyOnceWith({ provider: 'other', model: 'selected', maxTokens: expect.any(Number) }, expect.any(AbortSignal))
     expect(provider.listModels).toHaveBeenCalledExactlyOnceWith('other')
   })
 
@@ -175,12 +179,21 @@ describe('Mnemon Host membridge task models', () => {
     ])
   })
 
-  it('validates a user override once per resolved job, not once per row', async () => {
+  it('refuses a user-pinned override once its model is no longer advertised', async () => {
     const { provider, models } = await host()
     const pin = await models.resolve({ modelOverride: { provider: 'other', model: 'selected' } })
-    for (let row = 0; row < 2; row++) await models.extract(request({ modelOverride: pin }))
-    expect(provider.listModels).toHaveBeenCalledExactlyOnceWith('other')
-    expect(provider.prepareCall).toHaveBeenCalledTimes(2)
+    await models.extract(request({ modelOverride: pin }))
+    provider.listModels.mockResolvedValueOnce([])
+    await expect(models.extract(request({ modelOverride: pin }))).rejects.toThrow(/model override/i)
+    expect(provider.prepareCall).toHaveBeenCalledTimes(1)
+    expect(provider.listModels.mock.calls).toEqual([['other'], ['other'], ['other']])
+  })
+
+  it('rejects a session from a different observable workspace before dispatch', async () => {
+    const { provider, models } = await host({ taskAgentModel: { mode: 'inherit', followConversation: true } })
+    provider.setSessionWorkspace('F:/different-workspace')
+    await expect(models.extract(request({ sessionId: 'private-session', workspacePath: 'F:/fixture-workspace' }))).rejects.toThrow(/workspace.*match/i)
+    expect(provider.prepareCall).not.toHaveBeenCalled()
   })
 
   it('fails when no model is routed', async () => {
@@ -246,6 +259,23 @@ describe('Mnemon Host membridge task models', () => {
     expect(provider.stream).toHaveBeenCalledTimes(1)
   })
 
+  it.each([undefined, NaN, -1, 0])('enforces a low route output cap even if input usage is %s', async inputTokens => {
+    const { provider, models } = await host()
+    provider.setSessionMaxTokens(16)
+    respond(provider, text, { type: 'usage', usage: { inputTokens, outputTokens: 17 } }, stop)
+    await expect(models.extract(request({ sessionId: 'private-session' }))).rejects.toThrow(/output limit/i)
+    expect(provider.prepareCall).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ maxTokens: 16 }), expect.any(AbortSignal))
+  })
+
+  it('enforces the prepared cap if it is lower than the requested cap', async () => {
+    const { provider, models } = await host()
+    provider.prepareCall.mockImplementationOnce(async route => ({
+      config: { ...route, temperature: 0.1, maxTokens: 3 }, retryPolicy: {}, adapterDefaults: {}, stream: provider.stream,
+    }))
+    respond(provider, text, { type: 'usage', usage: { inputTokens: 3, outputTokens: 4 } }, stop)
+    await expect(models.extract(request())).rejects.toThrow(/output limit/i)
+  })
+
   it('does not disclose raw provider errors in the extraction response', async () => {
     const { provider, models } = await host()
     const sensitive = 'https://secret-key@example.invalid/provider'
@@ -284,6 +314,48 @@ describe('Mnemon Host membridge task models', () => {
     try { await expect(pending).rejects.toBe(error) }
     finally { resume.resolve() }
     await closed.promise
+  })
+
+  it('times out a stalled preparation and never dispatches if preparation subsequently resolves', async () => {
+    const { provider, models } = await host()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const prepared = Promise.withResolvers<Awaited<ReturnType<typeof provider.prepareCall>>>()
+    provider.prepareCall.mockReturnValueOnce(prepared.promise)
+    try {
+      const failure = expect(models.extract(request())).rejects.toThrow(/model extraction timed out/i)
+      await vi.advanceTimersByTimeAsync(60_000)
+      await failure
+      expect(provider.prepareCall.mock.calls[0]![1]?.aborted).toBe(true)
+      prepared.resolve({ config: { temperature: 0.1 }, retryPolicy: {}, adapterDefaults: {}, stream: provider.stream })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(provider.stream).not.toHaveBeenCalled()
+    } finally { vi.useRealTimers() }
+  })
+
+  it('times out waiting for EOF after stop and requests cleanup without waiting for it', async () => {
+    const { provider, models } = await host()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const eof = Promise.withResolvers<IteratorResult<unknown>>()
+    const closed = Promise.withResolvers<IteratorResult<unknown>>()
+    const close = vi.fn(() => closed.promise)
+    const next = vi.fn(() => eof.promise)
+      .mockResolvedValueOnce({ done: false, value: text })
+      .mockResolvedValueOnce({ done: false, value: stop })
+    provider.stream.mockImplementationOnce(() => ({
+      [Symbol.asyncIterator]() { return this }, next, return: close,
+    }) as unknown as AsyncGenerator<unknown>)
+    try {
+      const failure = expect(models.extract(request())).rejects.toThrow(/model extraction timed out/i)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(next).toHaveBeenCalledTimes(3)
+      await vi.advanceTimersByTimeAsync(60_000)
+      await failure
+      expect(close).toHaveBeenCalledOnce()
+    } finally {
+      eof.resolve({ done: true, value: undefined })
+      closed.resolve({ done: true, value: undefined })
+      vi.useRealTimers()
+    }
   })
 
   it('rejects catalog cancellation while model directory requests are stalled', async () => {

@@ -44,7 +44,7 @@ export interface MemoryTaskExtractionRequest extends MemoryTaskModelRouteRequest
 
 export interface MemoryTaskExtractionResult {
   text: string
-  /** Observed DSH stream counters; absent if the provider did not report them. */
+  /** Observed DSH counters: inputTokens is uncached input; cache tokens are separate and not returned. */
   usage?: { inputTokens: number; outputTokens: number }
 }
 
