@@ -65,6 +65,20 @@ function requireLayerOn(runtime: ScopedRuntime, sourceTypeId: string | undefined
     throw new Error(`Memory layer ${sourceTypeId} is off; turn it on to read or change it`)
   }
 }
+function managementWriteGuard(host: LiveMnemonRuntime, admitted: ScopedRuntime, payload: Record<string, unknown>): (sourceTypeId: string) => void {
+  const request = requestedScope(payload)
+  const generation = admitted.graph.memoryComposition.current()
+  return (sourceTypeId) => {
+    const current = scoped(host, request)
+    if (current.graph !== admitted.graph || current.scope.workspaceId !== admitted.scope.workspaceId ||
+        current.selectedWorkspace?.id !== admitted.selectedWorkspace?.id || current.graph.memoryComposition.current() !== generation) {
+      throw new Error('Memory management scope changed')
+    }
+    requireWritable(current)
+    requireLayerOn(current, sourceTypeId)
+    requireCapability(current, sourceTypeId, 'write')
+  }
+}
 function sourceTypeOf(generation: { sourceInstances(): ReadonlyArray<{ sourceInstanceKey: string; sourceTypeId: string }> } | undefined, sourceInstanceKey: string): string | undefined {
   return generation?.sourceInstances().find(source => source.sourceInstanceKey === sourceInstanceKey)?.sourceTypeId
 }
@@ -311,6 +325,7 @@ export function createReadHandler(input: LiveMnemonRuntime, lifecycle?: MnemonLi
             return success(await lease.generation.executeManagement({
               scope: runtime.scope, sourceInstanceKey: String(payload.sourceInstanceKey ?? ''), mode: 'read',
               operation: String(payload.operation ?? ''), input: (payload.input ?? null) as MemoryJsonValue, confirmed: false,
+              assertWriteAccess: managementWriteGuard(input, runtime, payload),
               ...(signal === undefined ? {} : { signal }),
             }))
           } finally { lease.release() }
@@ -437,6 +452,7 @@ export function createWriteHandler(input: LiveMnemonRuntime, lifecycle?: MnemonL
           scope: runtime.scope, sourceInstanceKey: String(payload.sourceInstanceKey ?? ''), mode: 'mutate',
           operation: String(payload.operation ?? ''), input: (payload.input ?? null) as MemoryJsonValue,
           confirmed: payload.confirmed === true,
+          assertWriteAccess: managementWriteGuard(input, runtime, payload),
           ...(typeof payload.expectedRevision === 'string' ? { expectedRevision: payload.expectedRevision } : {}),
           ...(signal === undefined ? {} : { signal }),
         }

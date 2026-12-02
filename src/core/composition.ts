@@ -796,6 +796,14 @@ export class MemoryCompositionGeneration {
       confirmed: requestValue.confirmed === true,
       ...(requestValue.signal === undefined ? {} : { signal: requestValue.signal }),
     }
+    const assertWriteAccess = requestValue.assertWriteAccess
+    if (assertWriteAccess !== undefined) request.assertWriteAccess = (sourceTypeId) => {
+      this.assertOpen()
+      const owns = [...this.sources.values()].some(candidate => candidate.installed.provenance.packageName === source.installed.provenance.packageName &&
+        candidate.installed.definition.manifest.typeId === sourceTypeId && candidate.installed.definition.manifest.capabilities.includes('write'))
+      if (!owns) throw new Error('No related writable Memory Source: ' + sourceTypeId)
+      assertWriteAccess(sourceTypeId)
+    }
     const result = await source.runtime.manage(request)
     return jsonClone({
       revision: requiredText(result.revision, 'memory Source management result revision', 500),

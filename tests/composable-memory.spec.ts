@@ -538,6 +538,26 @@ describe('Composable View Memory compiler', () => {
     await generation.dispose()
   })
 
+  it('limits the Host management write-policy check to Sources from the same package', async () => {
+    const base = sourceDefinition()
+    const checked = defineMemorySource({ ...base, create(context) {
+      return { ...base.create(context), manage(request) {
+        const check = (request as typeof request & { assertWriteAccess?: (type: string) => void }).assertWriteAccess
+        check?.('example')
+        expect(typeof check).toBe('function')
+        expect(() => check!('unrelated')).toThrow()
+        return { revision: 'source-r1', value: 'ok' }
+      } }
+    } })
+    const other = defineMemorySource({ ...base, manifest: {...base.manifest, typeId:'unrelated', packageName:'dsh-mnemon-source-unrelated'} })
+    const generation = new MemoryCompositionGeneration({ revision:1, sources:[installedSource(checked), installedSource(other,'unrelated')], strategies:[installedStrategy(strategyDefinition())] })
+    const policy = vi.fn((_type: string) => {})
+    try {
+      await expect(generation.executeManagement({scope:REQUEST.scope, mode:'read', sourceInstanceKey:'source:fixture', operation:'inspect', input:null, confirmed:false, ...{assertWriteAccess:policy}})).resolves.toMatchObject({value:'ok'})
+      expect(policy.mock.calls).toEqual([['example']])
+    } finally { await generation.dispose() }
+  })
+
   it('rejects Strategy attempts to select undeclared capabilities and disposes the candidate', async () => {
     const dispose = vi.fn()
     const bad = installedStrategy(strategyDefinition((_, facts) => ({

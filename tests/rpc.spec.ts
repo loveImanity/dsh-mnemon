@@ -240,6 +240,18 @@ describe('Mnemon Host RPC channels', () => {
       expect(await createWriteHandler(f.runtime)('nope', {})).toMatchObject({ ok: false, error: { code: 'bad-request' } })
     })
 
+    it('retains a live workspace write-policy check for admitted Source management', async () => {
+      const f = protocolFixture({ memoryTopology: { layers: { 'documents': { enabled: false } } } })
+      const request = { workspaceId: 'workspace', sourceInstanceKey: 'source:mnemon-source-runtime', operation: 'start', input: {}, expectedRevision: 'r1', confirmed: true }
+      expect(await createWriteHandler(f.runtime)('source-management-mutate', request)).toMatchObject({ ok: true })
+      const guard = (f.generation.executeManagement.mock.lastCall![0] as { assertWriteAccess: (sourceTypeId: string) => void }).assertWriteAccess
+      expect(typeof guard).toBe('function')
+      expect(() => guard('runtime')).not.toThrow()
+      expect(() => guard('documents')).toThrow(/layer|manual/)
+      f.route.participation.excluded = true
+      expect(() => guard('runtime')).toThrow()
+    })
+
     it('leases generic management independently of product-specific Source sessions', async () => {
       const f = protocolFixture()
       await createReadHandler(f.runtime)('source-management-catalog', { workspaceId: 'workspace', sessionId: 's1' })

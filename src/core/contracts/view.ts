@@ -48,6 +48,8 @@ export interface MemorySourceManagementRequest {
   expectedRevision?: string
   confirmed: boolean
   signal?: AbortSignal
+  /** Host-only policy check, never obtained from client JSON. Related Sources must share provenance. */
+  assertWriteAccess?: (sourceTypeId: string) => void
 }
 
 export interface MemorySourceManagementResult {
