@@ -20,6 +20,7 @@ import { MnemonGitHubAuth } from './github-auth.ts'
 import { registerGuidance } from './guidance.ts'
 import { createRuntimeGraph, LiveMnemonRuntime } from './runtime.ts'
 import { MnemonLifecycle, taskRoute } from './lifecycle.ts'
+import { createMembridgeHistoryAccess } from './membridge-history-access.ts'
 import { SkillEvolution } from './skill-evolution.ts'
 import type { Config as MnemonConfig, ResolvedSkillsConfig } from './protocol.ts'
 import { skillsSourceFor } from './skill-source.ts'
@@ -144,7 +145,11 @@ export function apply(rawContext: unknown, rawConfig: MnemonConfig | LiveHostCon
   }, () => runtime.config.runtimeMemory.maintenanceMaxTokens,
   (scope, signal, operation) => lifecycle.runRuntimeMaintenanceTask(scope, signal, operation))
   const lifecycle = new MnemonLifecycle(ctx, coordinator, runtime.config, runtime)
-  ctx.provide('mnemonMemory', Object.freeze({ ...extensions.service, taskModelsV1: lifecycle.taskModelsV1 }))
+  ctx.provide('mnemonMemory', Object.freeze({
+    ...extensions.service,
+    taskModelsV1: lifecycle.taskModelsV1,
+    localHistoryV1: Object.freeze({ admit: createMembridgeHistoryAccess(runtime) }),
+  }))
   const skills = new SkillEvolution({
     settings: () => skillSettings.get(),
     source: agent => skillsSourceFor(runtime, agent),

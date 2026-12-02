@@ -80,8 +80,14 @@ async function host(config: MnemonConfig = {}, provider = preparedProvider()) {
   expect(service?.installContributions).toBeTypeOf('function')
   const models = service?.taskModelsV1
   expect(models, 'the experimental Mnemon Host publishes taskModelsV1').toBeDefined()
-  return { provider, models: models! }
+  return { provider, models: models!, service }
 }
+
+it('publishes the local history gate on the native Host service before RPC wiring', async () => {
+  const { service } = await host()
+  expect(service?.localHistoryV1?.admit).toBeTypeOf('function')
+  expect(() => service!.localHistoryV1!.admit('untrusted relative path', 'read')).toThrow(/absolute workspace path/)
+})
 
 function respond(provider: ReturnType<typeof preparedProvider>, ...chunks: unknown[]) {
   provider.stream.mockImplementationOnce(async function* () { yield* chunks })

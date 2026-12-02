@@ -56,9 +56,17 @@ export interface MnemonTaskModelsV1 {
   extract(options: MemoryTaskExtractionRequest): Promise<MemoryTaskExtractionResult>
 }
 
+export interface MnemonLocalHistoryV1 {
+  /** Caller must already authenticate a local owner and resolve trusted persistence metadata. */
+  admit(workspacePath: string, capability: 'read' | 'write'): {
+    assert(sourceTypeId: 'personal-memory-v2' | 'team-memory-v2'): void
+  }
+}
+
 export interface MnemonMemoryService extends MemoryContributionService {
   /** Available from the experimental Host, not the standalone Core. */
   readonly taskModelsV1?: MnemonTaskModelsV1
+  readonly localHistoryV1?: MnemonLocalHistoryV1
 }
 
 declare module '@deepseek-ai/cordis' {
