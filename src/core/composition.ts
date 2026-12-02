@@ -724,6 +724,13 @@ export class MemoryCompositionGeneration {
     return [...this.sources.values()].map(source => ({ sourceInstanceKey: source.installed.instanceKey, sourceTypeId: source.installed.definition.manifest.typeId }))
   }
 
+  sourceOwnership(sourceInstanceKey: string): { packageName: string; capabilities: readonly string[] } | undefined {
+    this.assertOpen()
+    const source = this.sources.get(sourceInstanceKey)
+    if (source === undefined) return undefined
+    return { packageName: source.installed.provenance.packageName, capabilities: [...source.installed.definition.manifest.capabilities] }
+  }
+
   async managementRevision(sourceInstanceKey: string, scope: MemoryViewRequest['scope'], signal?: AbortSignal): Promise<string> {
     this.assertOpen()
     const source = this.sources.get(instanceKey(sourceInstanceKey, 'source'))
