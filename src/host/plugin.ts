@@ -29,7 +29,7 @@ import { MnemonSubagentCoordinator } from './subagent.ts'
 import { registerTools } from './tools.ts'
 import { registerMemoryWriteApproval } from './write-approval.ts'
 import { registerSubagentTokenUsage } from './subagent-token-usage.ts'
-import { provideMemoryRuntime } from '../core/runtime.ts'
+import { MemoryRuntime } from '../core/runtime.ts'
 import { MemoryPluginManagement } from './plugin-management.ts'
 import { registerViewRpc } from './view-rpc.ts'
 import { MemoryPluginInstallation } from './plugin-installation.ts'
@@ -60,7 +60,8 @@ export function apply(rawContext: unknown, rawConfig: MnemonConfig | LiveHostCon
   const config = plainHostConfig(rawConfig)
   const hostSettings = new ProfileMnemonSettings(ctx, rawConfig)
   registerSubagentTokenUsage(ctx)
-  const extensions = provideMemoryRuntime(ctx)
+  const extensions = new MemoryRuntime()
+  ctx.effect(() => () => extensions.dispose(), 'dsh-mnemon.core()')
   const memoryPlugins = new MemoryPluginManagement(ctx, extensions, hostSettings)
   const pluginInstallation = new MemoryPluginInstallation(ctx)
   const skillSettings = hostSettings.register<ResolvedSkillsConfig>('mnemon-skills', SkillsConfig, {
@@ -143,6 +144,7 @@ export function apply(rawContext: unknown, rawConfig: MnemonConfig | LiveHostCon
   }, () => runtime.config.runtimeMemory.maintenanceMaxTokens,
   (scope, signal, operation) => lifecycle.runRuntimeMaintenanceTask(scope, signal, operation))
   const lifecycle = new MnemonLifecycle(ctx, coordinator, runtime.config, runtime)
+  ctx.provide('mnemonMemory', Object.freeze({ ...extensions.service, taskModelsV1: lifecycle.taskModelsV1 }))
   const skills = new SkillEvolution({
     settings: () => skillSettings.get(),
     source: agent => skillsSourceFor(runtime, agent),

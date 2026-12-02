@@ -6,7 +6,10 @@ export const experimentalSourceReviewExecutorVersion = 1
 export const experimentalMemorySourceToolVersion = 1
 export { reserveMemoryProjection } from './projection-reservation.ts'
 export { installMemory } from './install.ts'
-export type { MnemonMemoryService, InstallMemoryOptions, MemoryInstallContribution } from './service.ts'
+export type {
+  MnemonMemoryService, MemoryContributionService, InstallMemoryOptions, MemoryInstallContribution,
+  MnemonTaskModelsV1, MemoryTaskModelRoute, MemoryTaskModelRouteRequest, MemoryTaskExtractionRequest, MemoryTaskExtractionResult,
+} from './service.ts'
 export { defineMemoryPlugin, defineMemorySource, defineMemoryStrategy, defineMemoryStrategyExtension } from '../core/definitions.ts'
 export { record as memoryInputRecord, text as memoryInputText, integer as memoryInputInteger, stringArray as memoryInputStringArray, truncate as truncateMemoryText, receipt as createMemoryMutationReceipt, migrationLineage as memoryInputMigrationLineage } from './input.ts'
 export { memoryConfigurationDigest } from './input.ts'
