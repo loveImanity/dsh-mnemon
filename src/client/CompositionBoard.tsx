@@ -4,7 +4,7 @@ import type { MemoryCompositionStatus } from '../host/protocol.ts'
 import type { MemoryPluginEntryView, MemoryPluginPreference, MemoryViewDashboard } from '../host/view-protocol.ts'
 import { componentCopy, isExperimental, nameList } from './component-copy.ts'
 import { ComponentDetails, ComponentPage, MainChoice, type ComponentDetailsProps, type ComponentState } from './component-details.tsx'
-import { componentModel, enhancementApplies, layerOf, mainPlan, relationsOf, sourceOf, switchPlan, unmetRequirements, type MemoryComponentModel, type SwitchPlan } from './component-model.ts'
+import { canChooseMain, componentModel, enhancementApplies, layerOf, mainPlan, relationsOf, sourceOf, switchPlan, unmetRequirements, type MemoryComponentModel, type SwitchPlan } from './component-model.ts'
 import { ActionButton, Callout, Reveal, TARGET } from './feedback.tsx'
 import { MnemonTooltip } from './tooltip.tsx'
 import type { MnemonKey, MnemonTranslate } from './locales.ts'
@@ -88,7 +88,10 @@ function requestOf(plan: SwitchPlan): Record<string, MemoryPluginPreference> | u
 }
 
 export function chooseMain(store: MnemonViewStore, dashboard: MemoryViewDashboard, entry: MemoryPluginEntryView): Promise<boolean> {
-  const entries = requestOf(mainPlan(dashboard, entry))
+  if (!dashboard.writable || !canChooseMain(entry)) return Promise.resolve(false)
+  const plan = mainPlan(dashboard, entry)
+  if (plan.changes?.some(change => !change.entry.writable)) return Promise.resolve(false)
+  const entries = requestOf(plan)
   return entries === undefined ? Promise.resolve(false) : store.apply('strategy:' + entry.entryId, entry.typeId!, entries)
 }
 
@@ -329,7 +332,7 @@ export function CompositionBoard(props: CompositionBoardProps): JSX.Element | nu
     const isMain = entry.roles.includes('strategy')
     const item = isMain ? undefined : [...sourceItems, ...otherItems].find(candidate => candidate.entry === entry)
     const control = isMain
-      ? <MainChoice selected={entry.typeId === board.strategyTypeId} disabled={locked || !entry.writable} t={t} onChoose={() => { void chooseMain(view.store, board, entry) }} />
+      ? <MainChoice selected={entry.typeId === board.strategyTypeId} disabled={locked || !canChooseMain(entry)} t={t} onChoose={() => { void chooseMain(view.store, board, entry) }} />
       : item === undefined ? null : <Switch className={css.switch} checked={item.checked} label={item.label} disabled={item.disabled} onChange={item.onSwitch} />
     return {
       entry, dashboard: board, name, hint: componentCopy(entry, localePreference).hint,
@@ -406,7 +409,7 @@ function MainStrategyRow(props: CompositionBoardProps & { model: MemoryComponent
         {mains.length === 1
           ? <span className={css.boardValue}>{props.name(mains[0]!)}</span>
           : <SettingSelect labelledBy={`${id}-title`} value={dashboard.strategyTypeId} disabled={props.locked} onChange={choose}
-            options={mains.map(entry => ({ value: entry.typeId!, label: props.name(entry), detail: componentCopy(entry, localePreference).hint, ...(entry.writable ? {} : { disabled: true }) }))} />}
+            options={mains.map(entry => ({ value: entry.typeId!, label: props.name(entry), detail: componentCopy(entry, localePreference).hint, ...(canChooseMain(entry) ? {} : { disabled: true }) }))} />}
       </div>
     </div>
   </div>
@@ -416,7 +419,7 @@ function problemOf(props: CompositionBoardProps, model: MemoryComponentModel, da
   const { view, system, t } = props
   const { selected, composing, idle, contenders } = model
   const choose = (entry: MemoryPluginEntryView) => (): void => { void chooseMain(view.store, dashboard, entry) }
-  const enableSelected = selected !== undefined && !selected.enabled
+  const enableSelected = selected !== undefined && !selected.enabled && canChooseMain(selected)
     ? [{ key: 'strategy:' + selected.entryId, label: t('config.enableStrategy', { strategy: name(selected) }), primary: true, run: choose(selected) }]
     : []
   if (composing === undefined) {
@@ -433,7 +436,7 @@ function problemOf(props: CompositionBoardProps, model: MemoryComponentModel, da
     return {
       tone: 'warning',
       text: selected === undefined ? t('board.fallbackMissing', { composing: name(composing) }) : t('board.fallback', { selected: name(selected), composing: name(composing) }),
-      actions: [...enableSelected, { key: 'strategy:' + composing.entryId, label: t('config.useStrategy', { strategy: name(composing) }), run: choose(composing) }],
+      actions: [...enableSelected, ...canChooseMain(composing) ? [{ key: 'strategy:' + composing.entryId, label: t('config.useStrategy', { strategy: name(composing) }), run: choose(composing) }] : []],
     }
   }
   if (system !== null && !system.serving) {
@@ -447,11 +450,11 @@ function problemOf(props: CompositionBoardProps, model: MemoryComponentModel, da
   }
   if (system !== null && system.evaluation.state !== 'ready') return { tone: 'warning', text: t('board.stale'), actions: [] }
   if (idle.length > 0) {
-    const names = nameList(idle.map(name), t)
+    const stoppable = idle.filter(entry => entry.writable)
     return {
-      tone: 'warning', text: t('board.idle', { strategies: names }),
-      actions: [{ key: 'strategy:idle', label: t('config.stopStrategies', { strategies: names }),
-        run: () => { void view.store.setEnabled('strategy:idle', idle.map(entry => ({ entry, enabled: false }))) } }],
+      tone: 'warning', text: t('board.idle', { strategies: nameList(idle.map(name), t) }),
+      actions: stoppable.length === 0 ? [] : [{ key: 'strategy:idle', label: t('config.stopStrategies', { strategies: nameList(stoppable.map(name), t) }),
+        run: () => { void view.store.setEnabled('strategy:idle', stoppable.map(entry => ({ entry, enabled: false }))) } }],
     }
   }
   return undefined

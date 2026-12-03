@@ -29,13 +29,14 @@ export function componentModel(dashboard: MemoryViewDashboard): MemoryComponentM
 
 export function layerOf(entry: MemoryPluginEntryView): string | undefined {
   if (!entry.roles.includes('source')) return undefined
-  if (entry.typeId !== undefined) return entry.typeId
+  const typeId = entry.sourceTypeId ?? entry.typeId
+  if (typeId !== undefined) return typeId
   return entry.packageName.startsWith(SHIPPED_SOURCE_PREFIX) ? entry.packageName.slice(SHIPPED_SOURCE_PREFIX.length) : undefined
 }
 
 export function sourceOf(dashboard: MemoryViewDashboard, layerId: string): MemoryPluginEntryView | undefined {
   const sources = dashboard.entries.filter(entry => entry.roles.includes('source'))
-  return sources.find(entry => entry.typeId === layerId) ?? sources.find(entry => layerOf(entry) === layerId)
+  return sources.find(entry => (entry.sourceTypeId ?? entry.typeId) === layerId) ?? sources.find(entry => layerOf(entry) === layerId)
 }
 
 function provides(entry: MemoryPluginEntryView, capability: string): boolean {
@@ -119,8 +120,14 @@ export function switchPlan(dashboard: MemoryViewDashboard, entry: MemoryPluginEn
   return planSwitches(dashboard, [{ entry, enabled }])
 }
 
+export function canChooseMain(entry: MemoryPluginEntryView): boolean {
+  return entry.typeId !== undefined && entry.roles.includes('strategy') && (entry.writable || running(entry))
+}
+
 export function mainPlan(dashboard: MemoryViewDashboard, entry: MemoryPluginEntryView): SwitchPlan {
-  const others = dashboard.entries.filter(other => other !== entry && other.enabled && other.roles.includes('strategy') && other.typeId !== undefined)
+  // Selecting a running read-only Strategy changes only the saved strategy preference.
+  if (!entry.writable) return { changes: [] }
+  const others = dashboard.entries.filter(other => other !== entry && other.enabled && other.writable && other.roles.includes('strategy') && other.typeId !== undefined)
   return planSwitches(dashboard, [{ entry, enabled: true }, ...others.map(other => ({ entry: other, enabled: false }))])
 }
 

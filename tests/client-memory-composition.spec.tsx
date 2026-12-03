@@ -148,6 +148,66 @@ describe('memory composition board', () => {
     expect(problem()).toBeNull()
   })
 
+  const bridge = entry('include:mnemon-membridge', 'dsh-mnemon-membridge', ['source', 'strategy'], 'personal-team', {
+    ...on, writable: false, label: { en: 'MemBridge', 'zh-CN': 'MemBridge · 忆桥' }, provides: [{ id: 'personal-team.memory', exclusive: false }],
+  })
+
+  it('shows the saved MemBridge strategy without offering a fallback action', async () => {
+    const { connection } = fixture([{ ...threeTier, ...off }, bridge], { strategyTypeId: 'personal-team' })
+    render(<Composition connection={connection} language="zh-CN" t={translateZh} />)
+    await waitFor(() => expect(selectedMain('主策略')).toBe('MemBridge · 忆桥'))
+    expect(problem()).toBeNull()
+  })
+
+  it('uses the registered source ID for the mixed-role source row, not the strategy ID', async () => {
+    const { connection } = fixture([{ ...threeTier, ...off }, { ...bridge, sourceTypeId: 'personal-memory-v2' }], { strategyTypeId: 'personal-team' })
+    const saveLayer = vi.fn(async () => {})
+    render(<Composition connection={connection} language="en" t={translateEn} system={system({ 'personal-memory-v2': true })} layers={{ set: saveLayer }} />)
+    const sourceSwitch = await screen.findByRole('switch', { name: 'MemBridge' })
+    expect(sourceSwitch.closest('[data-mnemon-target]')?.getAttribute('data-mnemon-target')).toBe('layer:personal-memory-v2')
+    expect(board().querySelector('[data-mnemon-target="layer:personal-team"]')).toBeNull()
+    fireEvent.click(sourceSwitch)
+    await waitFor(() => expect(saveLayer).toHaveBeenCalledWith('personal-memory-v2', false))
+  })
+
+  it.each(['fallback button', 'selector'])('chooses the running read-only strategy through the %s without changing Entries', async method => {
+    const { applied, connection } = fixture([method === 'fallback button' ? { ...threeTier, ...off } : threeTier, bridge])
+    render(<Composition connection={connection} language="en" t={translateEn} />)
+    await waitFor(() => expect(selectedMain()).toBe('Layered strategy'))
+    if (method === 'fallback button') fireEvent.click(screen.getByRole('button', { name: /^Use .*MemBridge/u }))
+    else chooseMain('MemBridge')
+    await waitFor(() => expect(applied).toEqual([{ expectedRevision: 'view-1', strategyTypeId: 'personal-team', entries: {} }]))
+    await waitFor(() => expect(selectedMain()).toBe('MemBridge'))
+    expect(screen.queryByRole('button', { name: /^Use .*MemBridge/u })).toBeNull()
+  })
+
+  it('does not enable a non-running read-only strategy or submit from a read-only page', async () => {
+    const stopped = fixture([{ ...threeTier, ...off }, { ...bridge, ...off }], { strategyTypeId: 'personal-team' })
+    const view = render(<Composition connection={stopped.connection} language="en" t={translateEn} />)
+    await waitFor(() => expect(selectedMain()).toBe('MemBridge'))
+    expect(screen.queryByRole('button', { name: /^(Turn on|Use) .*MemBridge/u })).toBeNull()
+    expect(stopped.applied).toHaveLength(0)
+    const running = fixture([{ ...threeTier, ...off }, bridge])
+    view.rerender(<Composition connection={running.connection} readOnly language="en" t={translateEn} />)
+    const fallback = await screen.findByRole('button', { name: /^Use .*MemBridge/u })
+    expect(disabled(fallback)).toBe(true)
+    fireEvent.click(fallback)
+    expect(running.applied).toHaveLength(0)
+  })
+
+  it('chooses a managed strategy without trying to disable a read-only one', async () => {
+    const { applied, connection } = fixture([threeTier, general, bridge], { strategyTypeId: 'personal-team' })
+    render(<Composition connection={connection} language="en" t={translateEn} />)
+    await waitFor(() => expect(selectedMain()).toBe('MemBridge'))
+    chooseMain('General strategy')
+    await waitFor(() => expect(applied).toEqual([{ expectedRevision: 'view-1', strategyTypeId: 'general', entries: {
+      'mnemon-strategy-default-three-tier': { enabled: false, config: {} },
+      'mnemon-strategy-general': { enabled: true, config: {} },
+    } }]))
+    await waitFor(() => expect(selectedMain()).toBe('General strategy'))
+    expect(screen.queryByRole('button', { name: /^Turn off/u })).toBeNull()
+  })
+
   it('undoes a switch from its toast, and only confirms the undo', async () => {
     const { applied, connection } = fixture([threeTier, general, capture])
     render(<Composition connection={connection} language="en" t={translateEn} />)

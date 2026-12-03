@@ -10,7 +10,7 @@ import { viewManagementFixture, type ViewManagementFixtureOptions } from './fixt
 import type { RuntimeMemorySnapshot } from 'dsh-mnemon-source-runtime/contracts'
 import type { Context } from '@deepseek-ai/cordis'
 import { COMPOSABLE_MEMORY_API_VERSION } from 'dsh-mnemon/contracts'
-import { defineMemoryStrategy, defineMemoryStrategyConfiguration, installMemory } from 'dsh-mnemon/extension-sdk'
+import { defineMemoryPlugin, defineMemorySource, defineMemoryStrategy, defineMemoryStrategyConfiguration, installMemory } from 'dsh-mnemon/extension-sdk'
 import { sessionLog } from './fixtures/session-log.ts'
 
 type Fixture = Awaited<ReturnType<typeof viewManagementFixture>>
@@ -47,6 +47,39 @@ describe('View configuration with the real pinned DSH Cordis Loader', () => {
     expect(f.engine.contributionSnapshot().revision).toBe(before)
     expect(f.settings.mutate).not.toHaveBeenCalled()
     expect(f.treeWrite).not.toHaveBeenCalled()
+  })
+
+  it('selects a running mixed-role plugin by Strategy ID without granting control of its entry', async () => {
+    const f = await fixture()
+    const name = 'dsh-mnemon-membridge'
+    const id = 'mnemon-membridge'
+    const sources = (['personal-memory-v2', 'team-memory-v2'] as const).map((typeId, index) => {
+      const role = index === 0 ? 'personal-private' : 'team-shared'
+      return defineMemorySource({
+        manifest: { apiVersion: COMPOSABLE_MEMORY_API_VERSION, kind: 'source', typeId, packageName: name, role, capabilities: ['project'], consistency: 'exact-snapshot' },
+        create: context => ({
+          facts: () => ({ sourceInstanceKey: context.sourceInstanceKey, sourceTypeId: typeId, role, availability: 'ready', revision: 'r1', capabilities: ['project'], routeIds: [], actionIds: [] }),
+          project: () => ({ fragments: [], readGrant: { id: 'grant', sourceInstanceKey: context.sourceInstanceKey, schema: 'fixture/v1', value: {}, revision: 'r1', consistency: 'exact-snapshot' } }),
+        }),
+      })
+    })
+    f.modules[name] = { name, inject: ['mnemonMemory'], apply: (ctx: Context) => installMemory(ctx, {
+      plugin: defineMemoryPlugin({ packageName: name, label: { en: 'MemBridge', 'zh-CN': '忆桥' }, description: { en: 'Personal and team memory.', 'zh-CN': '个人与团队记忆。' }, roles: ['source', 'strategy'], provides: [{ id: 'personal-team.memory' }] }),
+      sources,
+      strategies: [defineMemoryStrategy({ manifest: { apiVersion: COMPOSABLE_MEMORY_API_VERSION, kind: 'strategy', typeId: 'personal-team', packageName: name,
+        deterministic: true, supportedSourceRoles: ['personal-private', 'team-shared'], maxSources: 2, maxRoutes: 1, maxActions: 1 },
+      compose: () => ({ strategyTypeId: 'personal-team', explanation: 'Test strategy with no projected sources.', sources: [] }) })],
+    }) }
+    await f.loader.root.update([...f.profileEntries, { id, name }])
+    const catalog = await f.management.catalog()
+    expect(catalog.entries.find(entry => entry.entryId === id)).toMatchObject({ typeId: 'personal-team', sourceTypeId: 'personal-memory-v2', roles: ['source', 'strategy'], writable: false, enabled: true, active: true })
+    const select = { expectedRevision: catalog.revision, strategyTypeId: 'personal-team', entries: {} }
+    await expect(f.management.apply(f.config, scope(f), { ...select, entries: { [id]: { enabled: false, config: {} } } })).rejects.toThrow('Memory plugin Entry is not managed by this Host')
+    await f.management.apply(f.config, scope(f), select)
+    expect(f.management.resolveConfig(f.config).memoryTopology.strategyId).toBe('personal-team')
+    expect(f.loader.resolve(id).disabled).toBe(false)
+    expect(f.treeWrite).not.toHaveBeenCalled()
+    await expect(f.management.apply(f.config, scope(f), select)).rejects.toThrow('configuration changed')
   })
 
   it('applies Source and Strategy activation through one graph transaction', async () => {

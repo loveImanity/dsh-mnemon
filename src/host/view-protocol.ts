@@ -24,6 +24,8 @@ export interface MemoryPluginEntryView {
   packageName: string
   roles: MemoryPluginRole[]
   typeId?: string
+  /** Source identity when this mixed-role row uses typeId for the Strategy. */
+  sourceTypeId?: string
   strategyTypeId?: string
   slot?: string
   label: MemoryPluginLocalizedText
