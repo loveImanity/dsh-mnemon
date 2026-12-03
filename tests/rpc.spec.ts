@@ -252,6 +252,27 @@ describe('Mnemon Host RPC channels', () => {
       expect(() => guard('runtime')).toThrow()
     })
 
+    it.each(['read', 'mutate'] as const)('reuses the live session workspace for generic management %s guard checks', async mode => {
+      const f = protocolFixture()
+      Reflect.deleteProperty(f.route, 'selectedWorkspace')
+      let cwd = '/fixture/unregistered'
+      const authorize = (request: unknown) => {
+        const operation = request as { scope: { workspaceId: string }; assertWriteAccess(type: string): void }
+        expect(operation.scope.workspaceId).toBe('/fixture/unregistered')
+        operation.assertWriteAccess('runtime')
+        cwd = '/fixture/changed'
+        expect(() => operation.assertWriteAccess('runtime')).toThrow(/scope changed/i)
+        return { revision: 'r2', value: {} }
+      }
+      f.generation.executeManagement.mockImplementation(async request => authorize(request))
+      const life = lifecycle({ workspaceRoot: (sessionId: string) => sessionId === 's1' ? cwd : undefined,
+        manageSource: async (_graph: unknown, request: unknown) => authorize(request) })
+      const handler = mode === 'read' ? createReadHandler(f.runtime, life) : createWriteHandler(f.runtime, life)
+      const result = await handler(`source-management-${mode}`, { sessionId: 's1', sourceInstanceKey: 'source:mnemon-source-runtime', operation: 'start', input: {}, confirmed: true })
+      expect(result).toMatchObject({ ok: true })
+      expect(cwd).toBe('/fixture/changed')
+    })
+
     it('leases generic management independently of product-specific Source sessions', async () => {
       const f = protocolFixture()
       await createReadHandler(f.runtime)('source-management-catalog', { workspaceId: 'workspace', sessionId: 's1' })

@@ -391,6 +391,10 @@ export interface MemoryActionContext {
   /** Experimental: exact unambiguous principalId from each selected Source's pinned read grant.
    * No raw grants or model-provided identity; absent for Sources without a pinned principal. */
   sourcePrincipals?: Record<string, string>
+  /** Native executor only: unambiguous binding fingerprints from pinned grants. */
+  sourceBindingFingerprints?: Record<string, string>
+  /** Native executor only: throws unless this Source type remains authorized for the current mutation. */
+  authorize?: (sourceTypeId: string) => void
 }
 
 export interface MemorySourceRuntime {

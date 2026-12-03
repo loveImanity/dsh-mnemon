@@ -222,7 +222,7 @@ describe('public plugin SDK boundary', () => {
   it('types the only Context service as its contribution protocol', () => {
     void (undefined as unknown as [ExcludedMemoryRuntime, ExcludedInstalledMemorySource, ExcludedMemoryContributionSnapshot])
     expectTypeOf<Context['mnemonMemory']>().toEqualTypeOf<MnemonMemoryService>()
-    expectTypeOf<keyof MnemonMemoryService>().toEqualTypeOf<'installContributions'>()
+    expectTypeOf<keyof sdk.MemoryContributionService>().toEqualTypeOf<'installContributions'>()
     expectTypeOf<MemorySourceRuntime['facts']>().toBeFunction()
     type Query = Parameters<NonNullable<MemorySourceRuntime['query']>>[0]
     type Mutation = Parameters<NonNullable<MemorySourceRuntime['mutate']>>[0]

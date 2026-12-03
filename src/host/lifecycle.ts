@@ -45,6 +45,8 @@ import { IdleReviewWatermarkStore } from './idle-review-watermark.ts'
 import { activationOwned, contextIsActive, isInactiveContextError, isCreatingChild, isRootAgent, isTaskRecord, rootAgents, titleTask, withReservedChild } from './agent-compat.ts'
 import { childComposition, startSubagent } from './subagent-start.ts'
 import { subagentFailureDetail } from './subagent-receipts.ts'
+import type { StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { MemoryTaskExtractionRequest, MemoryTaskExtractionResult, MemoryTaskModelRoute, MemoryTaskModelRouteRequest, MnemonTaskModelsV1 } from '../sdk/service.ts'
 
 type AgentRuntimeSource = Pick<MnemonAgentRuntimeSource, 'config' | 'forAgent' | 'executions' | 'onChanged' | 'memoryParticipation'>
 
@@ -904,6 +906,148 @@ interface WorkingDirectoryService {
 
 export type RoutedPick = { provider: string; model: string; reasoningEffort?: string }
 
+// The installed LLM's prepared-call contract is newer than this repo's dev
+// dependency. Keep the runtime seam structural; do not use the legacy stream path.
+type TaskCallConfig = RoutedPick & { maxTokens: number }
+interface PreparedTaskLlm {
+  prepareCall(config: TaskCallConfig, signal: AbortSignal): Promise<{
+    config: TaskCallConfig & { temperature?: number; stop?: string[] }
+    stream(request: TaskCallConfig & {
+      system: string
+      messages: Array<{ role: 'user'; content: Array<{ type: 'text'; text: string }> }>
+      tools: []
+      signal: AbortSignal
+    }): AsyncIterable<StreamChunk>
+  }>
+}
+
+const TASK_MODEL_MAX_INPUT_BYTES = 256 * 1024
+const TASK_MODEL_MAX_OUTPUT_BYTES = 128 * 1024
+const TASK_MODEL_MAX_OUTPUT_TOKENS = 8192
+const TASK_MODEL_MAX_CHUNKS = 65_536
+const TASK_MODEL_TIMEOUT_MS = 60_000
+
+function taskOverride(value: unknown): MemoryTaskModelRoute {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)
+    || Reflect.ownKeys(value).length !== 2 || !Object.hasOwn(value, 'provider') || !Object.hasOwn(value, 'model')) {
+    throw new Error('invalid task model override: expected only provider and model')
+  }
+  const { provider, model } = value as Partial<MemoryTaskModelRoute>
+  if (typeof provider !== 'string' || typeof model !== 'string' || !provider.trim() || !model.trim()) {
+    throw new Error('invalid task model override: provider and model must be non-empty')
+  }
+  return { provider: provider.trim(), model: model.trim() }
+}
+
+async function taskModelOperation<T>(signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
+  if (signal === undefined) return run()
+  signal.throwIfAborted()
+  let abort!: () => void
+  const interrupted = new Promise<never>((_, reject) => { abort = () => reject(signal.reason) })
+  signal.addEventListener('abort', abort, { once: true })
+  try { return await Promise.race([run(), interrupted]) }
+  finally { signal.removeEventListener('abort', abort) }
+}
+
+async function taskDirectoryModels(llm: HostLlmService, provider: string) {
+  let timeout: ReturnType<typeof setTimeout> | undefined
+  const timeoutMs = provider === 'deepseek-official' ? 6_000 : 3_000
+  try {
+    return await Promise.race([
+      llm.listModels(provider),
+      new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error(`model directory timed out after ${timeoutMs / 1000} seconds`)), timeoutMs) }),
+    ])
+  } finally { if (timeout !== undefined) clearTimeout(timeout) }
+}
+
+async function* extractionStream(open: () => AsyncIterable<StreamChunk>, signal: AbortSignal): AsyncGenerator<StreamChunk> {
+  let iterator: AsyncIterator<StreamChunk> | undefined
+  let done = false
+  try {
+    iterator = open()[Symbol.asyncIterator]()
+    while (true) {
+      const next = await taskModelOperation(signal, () => iterator!.next())
+      if (next.done) { done = true; return }
+      yield next.value
+    }
+  } catch {
+    signal.throwIfAborted()
+    // Never relay adapter error details (they can include connection data).
+    throw new Error('model extraction stream failed')
+  } finally {
+    if (!done) {
+      // Request cleanup even if next() is stalled. The outer deadline races
+      // this cleanup too: an adapter must not keep the caller waiting forever.
+      try { await iterator?.return?.() }
+      catch { signal.throwIfAborted(); throw new Error('model extraction stream cleanup failed') }
+    }
+  }
+}
+
+function validTokenCount(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0)
+}
+
+async function readTaskExtraction(stream: AsyncIterable<StreamChunk>, signal: AbortSignal, maxTokens: number): Promise<MemoryTaskExtractionResult> {
+  type Partial = { type: 'text' | 'reasoning'; bytes: number; text: string; closed: boolean }
+  const blocks = new Map<number, Partial>()
+  let bytes = 0
+  let chunks = 0
+  let stopped = false
+  let usage: MemoryTaskExtractionResult['usage']
+  for await (const chunk of stream) {
+    signal.throwIfAborted()
+    if (stopped) throw new Error('model extraction received data after its finish frame')
+    if (++chunks > TASK_MODEL_MAX_CHUNKS) throw new Error('model extraction output limit exceeded')
+    if (chunk.type === 'finish') {
+      const kind = chunk.reason?.kind
+      if (kind !== 'stop') {
+        const known = kind === 'error' || kind === 'aborted' || kind === 'tool-calls' || kind === 'max-tokens'
+        throw new Error(known ? `model extraction failed: ${kind} finish` : 'model extraction failed: abnormal finish')
+      }
+      stopped = true
+      continue
+    }
+    if (chunk.type === 'usage') {
+      const { inputTokens, outputTokens } = chunk.usage
+      if (validTokenCount(outputTokens)) {
+        if (outputTokens > maxTokens) throw new Error('model extraction output limit exceeded')
+        if (validTokenCount(inputTokens)) usage = { inputTokens, outputTokens }
+      }
+      continue
+    }
+    const type = chunk.type === 'block-start' ? chunk.blockType : chunk.type === 'block-end' ? chunk.block.type
+      : chunk.type === 'text-delta' ? 'text' : chunk.type === 'reasoning-delta' ? 'reasoning' : undefined
+    if (type !== 'text' && type !== 'reasoning') throw new Error('model extraction received an unsupported output block')
+    if (!Number.isSafeInteger(chunk.index) || chunk.index < 0) throw new Error('invalid model extraction output block')
+    let block = blocks.get(chunk.index)
+    if (block === undefined) {
+      block = { type, bytes: 0, text: '', closed: false }
+      blocks.set(chunk.index, block)
+    } else if (block.type !== type || block.closed || chunk.type === 'block-start') {
+      throw new Error('invalid model extraction output block sequence')
+    }
+    if (chunk.type === 'block-start') continue
+    const content = chunk.type === 'block-end' && 'text' in chunk.block ? chunk.block.text
+      : chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' ? chunk.text : undefined
+    if (typeof content !== 'string') throw new Error('invalid model extraction output block')
+    const contentBytes = Buffer.byteLength(content)
+    // A final block is authoritative and normally repeats the deltas. Count
+    // the larger representation, never both, as part of the bounded output.
+    const additional = chunk.type === 'block-end' ? Math.max(0, contentBytes - block.bytes) : contentBytes
+    bytes += additional
+    block.bytes += additional
+    if (bytes > TASK_MODEL_MAX_OUTPUT_BYTES) throw new Error('model extraction output limit exceeded')
+    if (block.type === 'text') block.text = chunk.type === 'block-end' ? content : block.text + content
+    if (chunk.type === 'block-end') block.closed = true
+  }
+  signal.throwIfAborted()
+  // EOF without an explicit stop is not a successful model call.
+  if (!stopped) throw new Error('model extraction missing its terminal finish frame')
+  const text = [...blocks.values()].map(block => block.text).join('')
+  return { text, ...(usage === undefined ? {} : { usage }) }
+}
+
 export const TASK_ROUTE: unique symbol = Symbol.for('dsh-mnemon.taskRoute')
 
 export function taskRoute(agent: HostAgent): RoutedPick | undefined {
@@ -919,6 +1063,32 @@ export class MnemonLifecycle {
   private readonly taskAgentIds = new Set<string>()
   private readonly supervisedWritebacks = new Map<string, { content: string; result: Promise<SupervisedWritebackResult> }>()
   private skillEvolution: SkillEvolution | undefined
+  private readonly taskModelPins = new WeakMap<MemoryTaskModelRoute, { config: TaskCallConfig; explicit: boolean }>()
+  readonly taskModelsV1 = Object.freeze<MnemonTaskModelsV1>({
+    supportsBeforeDispatch: true,
+    catalog: ({ sessionId, signal } = {}) => taskModelOperation(signal, async () => {
+      const catalog = await this.taskAgentModels(true, sessionId)
+      return { ...catalog, failures: catalog.failures.map(({ id, name }) => ({ id, name, message: 'model directory unavailable' })) }
+    }),
+    resolve: (request = {}) => {
+      const options = { ...request }
+      const explicit = this.isExplicitExtractionRoute(options.modelOverride)
+      return taskModelOperation(options.signal, async () => {
+        const config = await this.extractionRoute(options)
+        const pin = Object.freeze({ provider: config.provider, model: config.model })
+        this.taskModelPins.set(pin, { config, explicit })
+        return pin
+      })
+    },
+    extract: async request => {
+      request.signal.throwIfAborted()
+      const deadline = new AbortController()
+      const signal = AbortSignal.any([request.signal, deadline.signal])
+      const timeout = setTimeout(() => deadline.abort(new Error('model extraction timed out')), TASK_MODEL_TIMEOUT_MS)
+      try { return await taskModelOperation(signal, () => this.extractTaskModel({ ...request, signal })) }
+      finally { clearTimeout(timeout) }
+    },
+  })
 
   constructor(
     private readonly ctx: HostContextShape,
@@ -1043,12 +1213,7 @@ export class MnemonLifecycle {
     }
     const entries = await Promise.all(providers.map(async provider => {
       try {
-        let timeout: ReturnType<typeof setTimeout> | undefined
-        const timeoutMs = provider.id === 'deepseek-official' ? 6_000 : 3_000
-        const models = await Promise.race([
-          llm.listModels(provider.id),
-          new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error(`model directory timed out after ${timeoutMs / 1000} seconds`)), timeoutMs) }),
-        ]).finally(() => { if (timeout !== undefined) clearTimeout(timeout) })
+        const models = await taskDirectoryModels(llm, provider.id)
         return {
           kind: 'group' as const,
           value: {
@@ -1071,6 +1236,96 @@ export class MnemonLifecycle {
       groups: entries.flatMap(entry => entry.kind === 'group' && entry.value.models.length > 0 ? [entry.value] : []),
       failures: entries.flatMap(entry => entry.kind === 'failure' ? [entry.value] : []),
     }
+  }
+
+  private isExplicitExtractionRoute(override: MemoryTaskModelRoute | undefined): boolean {
+    return override !== undefined && (this.taskModelPins.get(override)?.explicit ?? true)
+  }
+
+  private assertExtractionWorkspace(sessionId?: string, workspacePath?: string): void {
+    const id = sessionId?.trim()
+    const workspace = workspacePath?.trim()
+    if (id && workspace) {
+      const cwd = this.ctx.agents.get(id)?.session.header?.cwd?.trim()
+      if (cwd) {
+        const directoryKey = (value: string) => process.platform === 'win32' ? resolve(value).toLowerCase() : resolve(value)
+        if (directoryKey(cwd) !== directoryKey(workspace)) throw new Error('task model workspace does not match the live session')
+      }
+    }
+  }
+
+  private async assertListedExtractionRoute(route: RoutedPick, signal?: AbortSignal): Promise<void> {
+    const llm = llmService(this.ctx.get('llm'))
+    let listed = false
+    try {
+      listed = llm !== undefined && llm.listProviders().some(provider => provider.id === route.provider)
+        && (await taskDirectoryModels(llm, route.provider)).some(model => model.id === route.model)
+    } catch { /* a missing or unavailable directory cannot authorize an override */ }
+    signal?.throwIfAborted()
+    if (!listed) throw new Error('task model override is not available in the DSH model directory')
+  }
+
+  private assertExtractionProvider(route: RoutedPick): void {
+    let registered = false
+    try { registered = llmService(this.ctx.get('llm'))?.listProviders().some(provider => provider.id === route.provider) === true }
+    catch { /* do not expose raw directory errors */ }
+    if (!registered) throw new Error('task model provider is unavailable')
+  }
+
+  private async extractionRoute({ sessionId, workspacePath, modelOverride, signal }: MemoryTaskModelRouteRequest): Promise<TaskCallConfig> {
+    this.assertExtractionWorkspace(sessionId, workspacePath)
+    if (modelOverride !== undefined) {
+      const pin = this.taskModelPins.get(modelOverride)
+      if (pin !== undefined && !pin.explicit) return pin.config
+      const route = pin?.config ?? taskOverride(modelOverride)
+      await this.assertListedExtractionRoute(route, signal)
+      return pin?.config ?? { ...route, maxTokens: TASK_MODEL_MAX_OUTPUT_TOKENS }
+    }
+    const route = this.taskAgentModelOptions(sessionId ?? '', workspacePath)
+    if (!route?.provider || !route.model) throw new Error('no task Agent provider/model is available for extraction')
+    const { provider, model, reasoningEffort, maxTokens } = route
+    return {
+      provider, model,
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      maxTokens: maxTokens !== undefined && Number.isSafeInteger(maxTokens) && maxTokens > 0
+        ? Math.min(maxTokens, TASK_MODEL_MAX_OUTPUT_TOKENS) : TASK_MODEL_MAX_OUTPUT_TOKENS,
+    }
+  }
+
+  private async extractTaskModel(request: MemoryTaskExtractionRequest): Promise<MemoryTaskExtractionResult> {
+    const { task, instruction, input, signal } = request
+    if (task !== 'membridge-extraction') throw new Error('unsupported memory extraction task')
+    if (typeof instruction !== 'string' || typeof input !== 'string') throw new Error('task model instruction and input must be text')
+    if (Buffer.byteLength(instruction) + Buffer.byteLength(input) > TASK_MODEL_MAX_INPUT_BYTES) {
+      throw new Error('task model input limit exceeded')
+    }
+    const route = await this.extractionRoute(request)
+    signal.throwIfAborted()
+    const llm = this.ctx.get('llm') as Partial<PreparedTaskLlm> | undefined
+    if (typeof llm?.prepareCall !== 'function') throw new Error('prepared LLM call service unavailable')
+    let prepared: Awaited<ReturnType<PreparedTaskLlm['prepareCall']>>
+    try { prepared = await llm.prepareCall(route, signal) }
+    catch { signal.throwIfAborted(); throw new Error('model preparation failed') }
+    signal.throwIfAborted()
+    if (this.isExplicitExtractionRoute(request.modelOverride)) await this.assertListedExtractionRoute(route, signal)
+    signal.throwIfAborted()
+    const permission = request.beforeDispatch?.(signal)
+    if (permission !== undefined) await permission
+    signal.throwIfAborted()
+    // Preparation binds a registration, not its continued availability; check
+    // the live route and observable project again before handing off evidence.
+    this.assertExtractionProvider(route)
+    this.assertExtractionWorkspace(request.sessionId, request.workspacePath)
+    signal.throwIfAborted()
+    const preparedCap = prepared.config.maxTokens
+    const maxTokens = Number.isSafeInteger(preparedCap) && preparedCap > 0 ? Math.min(route.maxTokens, preparedCap) : route.maxTokens
+    return readTaskExtraction(extractionStream(() => prepared.stream({
+      ...prepared.config,
+      system: instruction,
+      messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
+      tools: [],
+      signal,
+    }), signal), signal, maxTokens)
   }
 
   private availableAgent(workspaceRoot?: string): HostAgent | undefined {
